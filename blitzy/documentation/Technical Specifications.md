@@ -9,21 +9,21 @@
 | Submodule path | Pinned commit | Checked-out branch | Clone remote (`.gitmodules`) |
 | --- | --- | --- | --- |
 | `services/customer-orders-api` | `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` | `2511_01` | `child_one_repo_of_submodule_ABK_7598.git` |
-| `services/warehouse-catalogue-api` | `f9f72d1c37091f8845e3e3727515fa713ebe20b1` | `2511_01` | `child_two_repo_of_submodule_ABK_7598.git` |
+| `services/warehouse-catalogue-api` | `5f61e29f6a058770f6af42fd25647f0066ac60f9` | `2511_01` | `child_two_repo_of_submodule_ABK_7598.git` |
 
-Each child is a complete, independently deployable HTTP API, one per language stack, and each child's history holds a single commit whose subject names it an analysis fixture (`Add customer orders API analysis fixture`, `Add warehouse catalogue API analysis fixture`):
+Each child is a complete, independently deployable HTTP API, one per language stack. The customer child's history holds a single commit, whose subject names it an analysis fixture (`Add customer orders API analysis fixture`). The warehouse child's history holds four commits: the fixture commit `f9f72d1` (`Add warehouse catalogue API analysis fixture`), then `14520ca` (adds the end-to-end shipment test), `a3125c1` (hardens it) and `5f61e29` (corrects its header comment). The parent holds nine commits and its HEAD is `aa4d03b`.
 
 | Service | Stack and pinned dependencies | Domain responsibility | Source of truth |
 | --- | --- | --- | --- |
 | Customer Orders API | Python, FastAPI 0.115.6, uvicorn 0.34.0 (`requirements.txt`) | Registration, login, product catalogue, order placement with stock decrement and rounded total, order lookup | `services/customer-orders-api/app/main.py` (73 lines, 7 routes) |
 | Warehouse Catalogue API | Node.js, Express 4.21.2, CommonJS (`package.json`) | SKU-keyed inventory intake, shipment creation with stock reservation, shipment lookup, one-way dispatch | `services/warehouse-catalogue-api/src/server.js` (53 lines, 6 routes) |
 
-Across both services the codebase is 13 tracked files and 225 lines, of which 129 lines are product code (`app/main.py` 73, `src/server.js` 53, `src/index.js` 3) and 43 lines are tests. There is no shared module, manifest, configuration, lockfile, container asset, pipeline definition, or database anywhere in the checkout.
+Across both services the codebase is 14 tracked files, 18 226 bytes and 461 lines, of which 129 lines are product code (`app/main.py` 73, `src/server.js` 53, `src/index.js` 3) and 278 lines are tests (`tests/test_routes.py` 26, `test/routes.test.js` 17, `test/e2e/shipment-flow.test.js` 235). There is no shared module, manifest, configuration, lockfile, container asset, pipeline definition, or database anywhere in the checkout.
 
 **Core business problem.** The two services model two halves of a single retail order-and-fulfilment journey, and each half keeps its own private ledger. Committing an order writes to the order service's `products`/`orders` dictionaries (`app/main.py` lines 6, 59–66); committing a shipment writes to the warehouse service's `inventory`/`shipments` maps (`src/server.js` lines 5–6, 31–35). Three structural gaps define the problem the code makes visible:
 
 - **No shared product identity.** Orders reference a `product_id` that the order service mints as a UUID (`app/main.py` lines 42–44), while inventory is keyed by SKU supplied by the caller (`src/server.js` line 11). No mapping exists between the two identifier spaces, and neither service references the other's vocabulary.
-- **No reconciliation between ledgers.** Order placement decrements the order service's own `stock` field (`app/main.py` line 59); shipment creation decrements the warehouse service's `quantity` (`src/server.js` line 31). Neither handler calls the other service — a search of both source trees finds no outbound HTTP client, and the only `fetch` in the checkout is the warehouse test calling its own `/health` (`test/routes.test.js` line 11).
+- **No reconciliation between ledgers.** Order placement decrements the order service's own `stock` field (`app/main.py` line 59); shipment creation decrements the warehouse service's `quantity` (`src/server.js` line 31). Neither handler calls the other service: no product file contains an outbound HTTP client, and the five journey requests plus the readiness polls the warehouse suite issues are all addressed over loopback to the process that suite spawns from its own `src/index.js` (`test/e2e/shipment-flow.test.js` lines 83–231), so no file calls another service.
 - **No enforced identity.** `POST /login` returns a string of the form `token-<user_id>` (`app/main.py` line 38) that no endpoint and no middleware ever validates; the warehouse service has no authentication surface at all. Credentials are stored verbatim in memory (`app/main.py` line 30) because no hashing library is declared in either manifest.
 
 At repository level the problem is one of verifiability, and the parent states the requirement itself: because no application behaviour is owned here, an analysis must discover both gitlinks and examine each child at the exact commit the parent pins rather than at a branch head (`README.md` line 9).
@@ -34,7 +34,7 @@ At repository level the problem is one of verifiability, and the parent states t
 | --- | --- | --- |
 | Client application developers | 13 JSON endpoints spanning registration, login, catalogue, orders, inventory, shipments and dispatch | `app/main.py` lines 21–73; `src/server.js` lines 8–51 |
 | Service maintainers | One deployment per stack, with every direct third-party version pinned | `requirements.txt`; `package.json` |
-| QA and test engineers | Two independent suites: in-process `TestClient` for Python, a real ephemeral socket plus `fetch` for Node | `tests/test_routes.py`; `test/routes.test.js` |
+| QA and test engineers | Two independent suites: in-process `TestClient` for Python, and two Node files — an in-process ephemeral listener (`test/routes.test.js`) plus a spawned-process journey driven over loopback (`test/e2e/shipment-flow.test.js`) | `tests/test_routes.py`; `test/routes.test.js`; `test/e2e/shipment-flow.test.js` |
 | Warehouse operations (modelled actor) | Receipt of stock by SKU and one-way dispatch of shipments with a recorded carrier | `POST /inventory`, `POST /shipments/:id/dispatch` (`src/server.js` lines 10–19, 44–51) |
 | Platform and analysis tooling | Gitlink pins, mount paths, clone URLs and the expected pinned-commit scan behaviour | `.gitmodules` lines 1–6; `README.md` line 9 |
 
@@ -48,8 +48,7 @@ The checkout contains no persona research, user journey documentation, or interf
 - **Guarded domain invariants within a process.** Duplicate e-mail registration, invalid credentials, unknown-product orders, non-positive quantities, over-selling against both `stock` and `quantity`, duplicate SKUs, and repeated dispatch are each rejected explicitly (`app/main.py` lines 27–28, 36–37, 53–58, 71–72; `src/server.js` lines 12–15, 25–30, 39–40, 46–47`).
 - **Self-declared coverage baseline.** Both child READMEs close with a `## Deliberate analysis gaps` section (`README.md` lines 12–13 in each child) that names what the suites do not prove, which bounds any claim of readiness made about this system.
 
-The corresponding cost of that value follows directly from the same code: every record lives in process memory and is lost on restart, no access control is enforced, and no automated test exercises a full purchase or fulfilment journey.
-
+The corresponding cost of that value follows directly from the same code: every record lives in process memory and is lost on restart, no access control is enforced, and only the warehouse fulfilment journey is now exercised end to end (`test/e2e/shipment-flow.test.js`) — the purchase journey remains unproven.
 
 ## 1.2 System Overview
 
@@ -57,7 +56,7 @@ The corresponding cost of that value follows directly from the same code: every 
 
 **Business context and market positioning.** Each child positions itself as one half of a commerce stack. The Customer Orders API describes itself as "A small FastAPI service for registration, authentication, catalogue management and order fulfilment" (`services/customer-orders-api/README.md` line 3); the Warehouse Catalogue API describes itself as "An Express service for inventory intake, shipment creation, shipment lookup and dispatch" (`services/warehouse-catalogue-api/README.md` line 3). Together the two sentences describe a customer-facing sales channel and a back-office warehouse channel.
 
-Beyond those sentences the checkout carries no market positioning: no customer segment, pricing, competitor, deployment-scale, or roadmap statement appears in any tracked file. The warehouse package is marked `"private": true` (`package.json` line 4) and declares version `1.0.0`, so it is neither published nor release-managed. Each child repository holds exactly one commit (`Add customer orders API analysis fixture` at `04259f8`; `Add warehouse catalogue API analysis fixture` at `f9f72d1`), and the parent holds one commit (`395c1ce`, "Add two child repositories as Git submodules"). The checkout is a pinned fixture snapshot rather than a release history.
+Beyond those sentences the checkout carries no market positioning: no customer segment, pricing, competitor, deployment-scale, or roadmap statement appears in any tracked file. The warehouse package is marked `"private": true` (`package.json` line 4) and declares version `1.0.0`, so it is neither published nor release-managed. The warehouse child's history now holds four commits — the fixture commit `f9f72d1` (`Add warehouse catalogue API analysis fixture`), then `14520ca` (adds the end-to-end shipment test), `a3125c1` (hardens it) and `5f61e29` (corrects its header comment) — while the customer child holds one (`Add customer orders API analysis fixture` at `04259f8`) and the parent holds nine with HEAD `aa4d03b`. The parent's tracked content also includes the two Blitzy documentation files under `blitzy/documentation/`. The checkout is still a pinned fixture snapshot rather than a release history: no repository carries a tag, and the parent's gitlinks, not the branch heads, are what an analysis binds to.
 
 **Current system limitations.** Every limitation below is a consequence of the in-process, single-module design rather than a defect in an individual handler.
 
@@ -71,10 +70,10 @@ Beyond those sentences the checkout carries no market positioning: no customer s
 | Unbounded, unpaginated reads | `app/main.py` lines 46–48; `src/server.js` line 21 | Response size grows with catalogue and inventory size; no filter, search or page parameters exist | None |
 | Type-only validation on the Python side | Three Pydantic models with no validators at `app/main.py` lines 8–19; `EmailStr` imported at line 2 but never used | Malformed e-mail addresses and negative `price` or `stock` values are accepted | Pydantic type coercion only |
 | Documented Node start command does not bind a port | `package.json` line 5 runs `node src/server.js`, but that module only exports `app` at line 53; the bind is `app.listen(port)` in `src/index.js` line 3, which no script references | `npm start` starts a process that never serves traffic; only `node src/index.js` listens | None |
-| Thin automated coverage | 4 tests in `tests/test_routes.py`; 1 test in `test/routes.test.js`; gaps named in both child READMEs, lines 12–13 | Login, duplicate registration, stock decrement, computed totals and the entire warehouse journey are unverified | Documented as deliberate gaps |
+| Thin automated coverage | 4 tests in `tests/test_routes.py`; 1 test in `test/routes.test.js` and 1 journey in `test/e2e/shipment-flow.test.js`; gaps named in both child READMEs, lines 12–13 | Login, duplicate registration, catalogue stock decrement and computed totals, every warehouse rejection path (invalid payload, duplicate SKU, insufficient inventory, repeated dispatch, unknown identifiers) and the whole purchase journey are unverified; only the warehouse shipment success path is proven end to end | Partly documented as deliberate gaps; the warehouse README no longer describes what its suite actually covers |
 | No observability or delivery automation | Only `console.log` at `src/index.js` line 3; no logger, Dockerfile, pipeline definition, environment file or lockfile anywhere in the checkout | Deployment, diagnosis and dependency auditing are manual | None |
 
-**Integration with the existing enterprise landscape.** No integration exists in either direction. No manifest declares a database driver, ORM, message broker, identity provider, HTTP client, or configuration library, and no tracked file performs an outbound call: the only `fetch` in the checkout targets the warehouse service's own `/health` from its test (`test/routes.test.js` line 11). Both services are leaf processes that expose HTTP and consume nothing.
+**Integration with the existing enterprise landscape.** No integration exists in either direction. No manifest declares a database driver, ORM, message broker, identity provider, HTTP client, or configuration library, and no tracked file calls another service: the only `fetch` calls in the checkout belong to the warehouse suite and are self-addressed — one `/health` probe against an in-process listener (`test/routes.test.js` line 11) and five journey requests plus readiness polls against the process that suite spawns (`test/e2e/shipment-flow.test.js`). Both services are leaf processes that expose HTTP and consume nothing.
 
 What they do offer an integrating environment is a narrow, uniform HTTP surface:
 
@@ -121,7 +120,7 @@ The Warehouse Catalogue API (`services/warehouse-catalogue-api/src/server.js`) e
 | Customer Orders application | `services/customer-orders-api/app/` (`main.py` 73 lines, `__init__.py` 0 bytes) | Builds the FastAPI app at import; owns three request models, three stores and seven handlers | Python, FastAPI 0.115.6, Pydantic v2 (`model_dump` at line 43) |
 | Python manifest and suite | `services/customer-orders-api/requirements.txt`; `tests/test_routes.py` | Four exact pins covering runtime and test together; four tests over an in-process `TestClient` with a store-clearing `setup_function` | pip, pytest 8.3.4, httpx 0.28.1 |
 | Warehouse application | `services/warehouse-catalogue-api/src/` (`server.js` 53 lines, `index.js` 3 lines) | Builds one Express app with two Maps and six handlers; `index.js` binds the port and logs startup | Node.js, Express 4.21.2, CommonJS |
-| Node manifest and suite | `services/warehouse-catalogue-api/package.json`; `test/routes.test.js` | Identity, `start` and `test` scripts, the single Express pin; one test that opens a real ephemeral socket | npm, `node --test`, `node:assert/strict` |
+| Node manifest and suite | `services/warehouse-catalogue-api/package.json`; `test/routes.test.js` (17 lines); `test/e2e/shipment-flow.test.js` (235 lines) | Identity, `start` and `test` scripts, the single Express pin; one test that probes `/health` on an in-process ephemeral listener, and one journey that spawns `src/index.js` on a reserved port and drives five routes over loopback | npm, `node --test`, `node:assert/strict`, `node:child_process`, `node:net` |
 
 ```mermaid
 flowchart TB
@@ -140,7 +139,8 @@ flowchart TB
     SERVER["src/server.js — 6 route handlers"]
     INDEX["src/index.js — PORT bind, default 3000"]
     WHSTORE[("inventory / shipments Maps")]
-    NODETEST["test/routes.test.js — node --test, 1 test"]
+    NODETEST["test/routes.test.js — in-process listener, health probe"]
+    NODEE2E["test/e2e/shipment-flow.test.js — spawned process, shipment journey"]
   end
   GITMOD --> MAIN
   GITMOD --> SERVER
@@ -153,18 +153,19 @@ flowchart TB
   INDEX --> SERVER
   SERVER --> WHSTORE
   NODETEST --> SERVER
+  NODEE2E --> INDEX
 ```
 
 No edge joins `app/main.py` to `src/server.js`: the two applications never call, import, or share state with each other, and the diagram's two subgraphs are connected only through the parent's pins and through external callers.
 
 **Core technical approach.**
 
-- **Two single-module services with no shared code.** All HTTP behaviour of each service lives in one file, and `services/` holds no shared package, dependency, or configuration. The checkout totals 13 tracked files and 225 lines, of which 129 are product code.
+- **Two single-module services with no shared code.** All HTTP behaviour of each service lives in one file, and `services/` holds no shared package, dependency, or configuration. The checkout totals 14 tracked files and 461 lines, of which 129 are product code.
 - **Import-time construction with process-lifetime state.** `app/main.py` builds `FastAPI(title="Customer Orders API")` and its three dictionaries at import time (lines 5–6); `src/server.js` builds one `express()` instance and its two Maps at import time (lines 2–6). Because the Python test client shares those module globals, the suite must clear them between tests (`tests/test_routes.py` lines 6–9).
 - **Two validation styles.** The Python side declares three Pydantic models and relies on type coercion, with no custom validators (`app/main.py` lines 8–19). The Node side hand-checks payloads with guard clauses that return early (`src/server.js` lines 12–15, 27–30).
 - **Two error envelopes.** FastAPI raises `HTTPException`, whose default body is a `detail` field; Express handlers return a uniform `error` string field. A client integrating with both must handle two response shapes.
 - **Split versus combined entry points.** `uvicorn app.main:app` targets the module-level app object directly, so the Python service needs no separate bootstrap file. On the Node side `server.js` only exports the app and `index.js` owns the bind, which is why the `start` script and the listening file diverge (see 1.2.1).
-- **Two testing philosophies.** Python exercises the ASGI app in-process with `TestClient`, opening no socket. Node binds the app to port `0`, calls `/health` over real TCP with the global `fetch`, and closes the server in a `finally` block (`test/routes.test.js` lines 8–16).
+- **Three testing lanes.** Python exercises the ASGI app in-process with `TestClient`, opening no socket. Node's `test/routes.test.js` binds the app to port `0`, calls `/health` over real TCP with the global `fetch`, and closes the server in a `finally` block (lines 8–16). Node's `test/e2e/shipment-flow.test.js` goes one level further: it never requires anything under `src/`, reserving a free port with a `net` probe, spawning `src/index.js` as a child with `PORT` set, polling `/health` until the child answers, then issuing five requests over loopback — three of them writes to the inventory and shipment Maps — before tearing the child down with `SIGTERM` and a `SIGKILL` escalation.
 - **Pinning without a lockfile.** All five direct dependencies are pinned exactly, but the Node tree has no lockfile, no hashes and no engine constraint, and runtime and test dependencies share one Python file.
 
 ### 1.2.3 Success Criteria
@@ -173,16 +174,16 @@ No edge joins `app/main.py` to `src/server.js`: the two applications never call,
 
 | Objective | Measure | Verification method | Status implied by the repository |
 | --- | --- | --- | --- |
-| Both suites pass | 4 pytest tests and 1 `node --test` test green | `pytest -q` in `services/customer-orders-api`; `npm test` in `services/warehouse-catalogue-api` (child READMEs lines 10–11) | Achievable from the code; no pipeline records a result |
-| Every declared route answers at its documented happy-path status | 13 routes, 13 success status codes | Handlers in `app/main.py` lines 21–73 and `src/server.js` lines 8–51 | 4 of 13 routes are asserted by a test |
+| Both suites pass | 4 pytest tests and 2 `node --test` tests green | `pytest -q` in `services/customer-orders-api`; `npm test` in `services/warehouse-catalogue-api` (child READMEs lines 10–11) | Achievable from the code; no pipeline records a result |
+| Every declared route answers at its documented happy-path status | 13 routes, 13 success status codes | Handlers in `app/main.py` lines 21–73 and `src/server.js` lines 8–51 | 10 of 13 routes are asserted by a test: warehouse 6 of 6, customer 4 of 7 |
 | Every declared rejection is enforced | 13 rejection paths: 6 Python, 7 Node | Guard clauses enumerated in 1.2.2 | 1 of 13 is asserted (`POST /orders` with an unknown product) |
 | Liveness is uniform across services | Both `GET /health` return exactly `{"status": "ok"}` | `app/main.py` lines 21–23; `src/server.js` line 8; asserted in both suites | Asserted in both suites |
 | Documented start commands serve traffic | `uvicorn app.main:app --host 127.0.0.1 --port 8000` and `npm start` | Manual start per each child README lines 6–7 | The Python command matches its entry point; the Node `start` script never reaches the bind in `src/index.js`, so the documented command does not serve traffic |
-| Tests start from clean state | Stores empty before each test | `setup_function` in `tests/test_routes.py` lines 6–9 | Achieved on the Python side; the Node suite has a single test and needs no reset |
+| Tests start from clean state | Stores empty before each test | `setup_function` in `tests/test_routes.py` lines 6–9 | Achieved on the Python side by store clearing. The Node side implements isolation through process lifecycle instead: the journey test does write both Maps, but every request runs against a child process it spawns and tears down, so no shared state survives a test (`test/e2e/shipment-flow.test.js` lines 23–132, 137) |
 
 **Critical success factors.**
 
-- **Pin discipline.** Each child must be analysed at the commit the parent records (`README.md` line 9), `04259f8` and `f9f72d1`, because neither child's interface is versioned by any other means: there are no tags, and each history holds a single commit.
+- **Pin discipline.** Each child must be analysed at the commit the parent records (`README.md` line 9), `04259f8` and `5f61e29`, because neither child's interface is versioned by any other means: there are no tags, the customer child holds a single commit and the warehouse child holds four.
 - **Reproducible installs.** All five direct dependencies are pinned exactly, so a fresh `pip install -r requirements.txt` and `npm install` resolve the same frameworks; transitive npm versions are not fixed.
 - **Service independence.** No shared import or configuration means a change in one service cannot break the other, at the cost of having no place where a cross-service invariant could be enforced.
 - **Reset-based isolation on the Python side.** Because the app, the models and the stores are module-level singletons, test validity depends on `setup_function` clearing `users`, `products` and `orders` before every test.
@@ -195,16 +196,15 @@ No edge joins `app/main.py` to `src/server.js`: the two applications never call,
 | --- | --- | --- |
 | HTTP routes exposed | 13 (7 customer + 6 warehouse) | `app/main.py` lines 21–73; `src/server.js` lines 8–51 |
 | Declared rejection paths | 13 (6 + 7) | Guard clauses in the same two files |
-| Automated tests | 5 (4 + 1) | `tests/test_routes.py`; `test/routes.test.js` |
-| Routes asserted by tests | 4 of 13 | Test bodies in both suites |
-| Declared coverage gaps | 12 (4 named in the Python README, 8 in the Node README) | Child `README.md` lines 12–13 |
+| Automated tests | 6 (4 + 2) | `tests/test_routes.py`; `test/routes.test.js`; `test/e2e/shipment-flow.test.js` |
+| Routes asserted by tests | 10 of 13 | Test bodies in all three files |
+| Declared coverage gaps | 12 (4 named in the Python README, 8 in the Node README) | Child `README.md` lines 12–13; the Node list is stale, since its five-journey item is now exercised by `test/e2e/shipment-flow.test.js` |
 | Direct dependencies pinned | 5 (4 with `==`, 1 npm exact) | `requirements.txt`; `package.json` line 6 |
 | Cross-service calls | 0 | No outbound HTTP client in either service |
 | Persistence backends | 0 | Only in-process dictionaries and Maps |
 | Authentication checks | 0 | A token value is issued at `app/main.py` line 38 but never read |
 
-One documentation discrepancy should be read alongside these counts: the comment at `test/routes.test.js` lines 5–6 states that the tests "focus on the health route and a single validation contract", yet the file contains exactly one test, the health probe. The child README's statement that "Only the health route is currently tested" (line 13) matches the code; the test file's own comment overstates coverage.
-
+Two documentation discrepancies should be read alongside these counts. The comment at `test/routes.test.js` lines 5–6 still overstates its own file, claiming the tests "focus on the health route and a single validation contract", yet that file contains exactly one test, the health probe. Conversely the warehouse README's statement that "Only the health route is currently tested" (line 13) now understates the package: `test/e2e/shipment-flow.test.js` exercises five of its six routes — intake, reservation, dispatch, shipment read-back and inventory read-back — and asserts the decremented quantity.
 
 ## 1.3 Scope
 
@@ -263,7 +263,7 @@ No workflow spans both services: the same conceptual stock reduction happens twi
 | HTTP and JSON contract per service | JSON request and response bodies over TCP, with documented bind commands | Child READMEs lines 6–7; `src/index.js` lines 2–3 |
 | Uniform liveness contract | `GET /health` returning `{"status": "ok"}` on both services | `app/main.py` lines 21–23; `src/server.js` line 8 |
 | Framework-generated API documentation | FastAPI's default `/docs` and `/openapi.json`, left enabled at construction | `app/main.py` line 5 |
-| Test-harness integration | In-process ASGI `TestClient` for Python; `node --test` with a real ephemeral listener and global `fetch` for Node | `tests/test_routes.py` lines 1–4; `test/routes.test.js` lines 1–11 |
+| Test-harness integration | In-process ASGI `TestClient` for Python; `node --test` with an in-process ephemeral listener and global `fetch` for the health probe; and a spawned `src/index.js` child addressed over loopback for the shipment journey | `tests/test_routes.py` lines 1–4; `test/routes.test.js` lines 1–11; `test/e2e/shipment-flow.test.js` lines 1–40, 134–235 |
 | Source-control composition | Two gitlinks resolved by `git submodule update --init` or `git clone --recurse-submodules` at the pinned commits | `.gitmodules` lines 1–6; parent tree gitlink entries; `README.md` line 9 |
 
 **Key technical requirements.**
@@ -273,10 +273,10 @@ No workflow spans both services: the same conceptual stock reduction happens twi
 | Python web framework | FastAPI 0.115.6 with the Pydantic 2 API (`model_dump` is called on a request model) | `requirements.txt` line 1; `app/main.py` line 43 |
 | ASGI server | uvicorn 0.34.0 serving `app.main:app` | `requirements.txt` line 2; child README line 7 |
 | Python test stack | pytest 8.3.4 plus httpx 0.28.1, the client behind `TestClient` | `requirements.txt` lines 3–4 |
-| Node.js runtime | Must supply the built-in test runner used by the `test` script and a global `fetch` used by the suite; no `engines` constraint is declared | `package.json` lines 1–8; `test/routes.test.js` line 11 |
+| Node.js runtime | Must supply the built-in test runner used by the `test` script, a global `fetch`, and the harness APIs the journey test depends on — `child_process.spawn`, `net`, `AbortSignal.timeout` and `AbortSignal.any` — which makes Node 20.3 or later the effective floor. No `engines` constraint is declared | `package.json` lines 1–8; `test/routes.test.js` line 11; `test/e2e/shipment-flow.test.js` lines 3–5, 86–91, 144 |
 | Node HTTP framework | Express 4.21.2, loaded as CommonJS because no `type` field is declared | `package.json` lines 1–8 |
 | Bind configuration | Warehouse: `process.env.PORT` defaulting to 3000. Customer Orders: uvicorn `--host 127.0.0.1 --port 8000` | `src/index.js` line 2; child README line 7 |
-| Repository composition | Each child resolved at the commit the parent pins: `04259f8` and `f9f72d1` | Parent gitlink entries; `README.md` line 9 |
+| Repository composition | Each child resolved at the commit the parent pins: `04259f8` and `5f61e29` | Parent gitlink entries; `README.md` line 9 |
 
 **Implementation boundaries.**
 
@@ -313,19 +313,19 @@ No workflow spans both services: the same conceptual stock reduction happens twi
 
 | Gap named by the repository | Source | Kind of gap |
 | --- | --- | --- |
-| A real HTTP purchase journey against a separately running service | Customer Orders `README.md` line 13 | End-to-end journey |
-| A browser or storefront journey | Customer Orders `README.md` line 13 | Client-facing journey |
-| Invalid login, duplicate registration, stock decrement, computed order totals | Customer Orders `README.md` line 13 | Behavioural coverage |
-| Receiving inventory, creating a shipment, verifying the decrement, retrieving the shipment, dispatching it | Warehouse `README.md` line 13 | End-to-end journey |
-| Duplicate SKU, insufficient inventory, repeated dispatch | Warehouse `README.md` line 13 | Boundary and conflict coverage |
+| A real HTTP purchase journey against a separately running service | Customer Orders `README.md` line 13 | End-to-end journey — genuinely absent |
+| A browser or storefront journey | Customer Orders `README.md` line 13 | Client-facing journey — genuinely absent |
+| Invalid login, duplicate registration, stock decrement, computed order totals | Customer Orders `README.md` line 13 | Behavioural coverage — genuinely absent |
+| Receiving inventory, creating a shipment, verifying the decrement, retrieving the shipment, dispatching it | Warehouse `README.md` line 13 | End-to-end journey — declared missing by the README, yet proven by `test/e2e/shipment-flow.test.js`; the README text is the stale artefact, not the code |
+| Duplicate SKU, insufficient inventory, repeated dispatch | Warehouse `README.md` line 13 | Boundary and conflict coverage — still absent, and invalid payloads and unknown identifiers join the list |
 
-Anything beyond these tests — persistence, authentication, cross-service reconciliation — is an architectural extension that the checkout neither plans nor accommodates.
+One of those entries no longer describes the code. The warehouse journey — intake, reservation, decrement, retrieval and dispatch — is exercised end to end by `test/e2e/shipment-flow.test.js`, which spawns the service on a reserved port, waits for `/health`, drives all five steps over loopback and asserts the remaining quantity of 6. The README's claim that the journey is missing is therefore a stale declaration rather than an open gap. What remains genuinely unproven in the warehouse package is its boundary and conflict surface: duplicate SKU, insufficient inventory, repeated dispatch, invalid payloads and unknown identifiers. Anything beyond these tests — persistence, authentication, cross-service reconciliation — is an architectural extension that the checkout neither plans nor accommodates.
 
 **Integration points not covered.**
 
 | Integration not covered | Consumer-visible effect | Evidence |
 | --- | --- | --- |
-| Service-to-service order and shipment coordination | An order never reserves warehouse stock, and a shipment never references an order | No outbound HTTP client in either service; only `fetch` is the warehouse test's own health probe |
+| Service-to-service order and shipment coordination | An order never reserves warehouse stock, and a shipment never references an order | No product code in either service contains an outbound HTTP client; the only `fetch` calls are the warehouse suite's self-addressed ones — the health probe on its in-process listener and the journey's five requests plus readiness polls against its own spawned child |
 | Shared identity or enterprise single sign-on | No party can verify a token issued by this system | `app/main.py` line 38 returns a token that no code validates |
 | Shared product identity | A product sold by the order service cannot be named to the warehouse service | UUID product ids (`app/main.py` lines 42–44) versus caller-supplied SKUs (`src/server.js` line 11) |
 | Database, cache, or message broker | No state survives the process, and no event leaves it | Four pinned Python packages and one pinned npm package, none of them a data client |
@@ -350,7 +350,6 @@ Anything beyond these tests — persistence, authentication, cross-service recon
 
 The exclusions above bound the system to single-instance, single-currency, in-memory, unauthenticated execution of its five workflows. Any use beyond that requires components the checkout does not contain.
 
-
 ## 1.4 References
 
 - `README.md` — parent repository declaration: the metadata-only statement, the two-submodule inventory with technology labels, and the expected behaviour of analysing each child at its pinned commit.
@@ -362,16 +361,14 @@ The exclusions above bound the system to single-instance, single-currency, in-me
 - `services/customer-orders-api/app/` — the application package; `__init__.py` is empty and `main.py` (73 lines) holds the entire HTTP surface.
 - `services/customer-orders-api/app/main.py` — app construction at line 5, the three in-memory stores at line 6, the three request models at lines 8–19, and all seven route handlers at lines 21–73, including every guard clause and the order-total computation.
 - `services/customer-orders-api/tests/test_routes.py` — the four tests, the module-level `TestClient`, and the `setup_function` that clears the shared stores; source for the covered-versus-uncovered comparison in 1.2.3.
-- `services/warehouse-catalogue-api/README.md` — the service's self-description, the `npm install` and `npm start` commands, the test command, and the `## Deliberate analysis gaps` section naming the untested journey and boundary cases.
+- `services/warehouse-catalogue-api/README.md` — the service's self-description, the `npm install` and `npm start` commands, the test command, and the `## Deliberate analysis gaps` section. That gap list is now stale relative to the code: its first item declares the shipment journey untested although `test/e2e/shipment-flow.test.js` drives it end to end, so only the duplicate-SKU, insufficient-inventory and repeated-dispatch items still describe an open gap.
 - `services/warehouse-catalogue-api/package.json` — identity and version, the `"private": true` flag, the `start` and `test` scripts, the single Express 4.21.2 pin, and the absent `type` and `engines` fields.
 - `services/warehouse-catalogue-api/src/` — the two-file implementation; `server.js` exports the app and `index.js` performs the port bind.
 - `services/warehouse-catalogue-api/src/server.js` — the Express app, the two Maps at lines 5–6, and all six route handlers at lines 8–51, including guard clauses, the `SHP-` identifier derivation, and the one-way dispatch transition.
-- `services/warehouse-catalogue-api/src/index.js` — the `PORT` override defaulting to 3000 and the single startup log line.
+- `services/warehouse-catalogue-api/src/index.js` — the `PORT` override defaulting to 3000 and the single startup log line; the process the journey test spawns.
 - `services/warehouse-catalogue-api/test/routes.test.js` — the one automated test, its ephemeral-port listener, global `fetch` call, and `finally`-block server close; also the source of the coverage comment that conflicts with the file's actual content.
-- Parent and child Git metadata (`git submodule status`, `git ls-tree`, `git log`, `git rev-parse`) — the pinned commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1`, the `160000` gitlink entries, the single commit in each child history, and the parent's one commit `395c1ce`.
-
-No external web sources were consulted; every claim in this section derives from the files and Git metadata above.
-
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — the 235-line process-level journey: the `net` probe that reserves a free port, the `child_process.spawn` of `src/index.js` with `PORT` handed over, the bounded `/health` readiness poll, the five requests carrying per-request timeouts, and the `SIGTERM`-then-`SIGKILL` teardown in `finally`.
+- Parent and child Git metadata (`git submodule status`, `git ls-tree`, `git log`, `git rev-parse`) — the pinned commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9`, the `160000` gitlink entries, the single commit in the customer child history versus the four commits in the warehouse child history (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`), and the parent's nine commits at HEAD `aa4d03b`. No repository carries a tag.
 
 # 2. Product Requirements
 
@@ -429,10 +426,10 @@ The product is the union of the two pinned child services plus the verification 
 | Status | Applied when | Features at this status |
 | --- | --- | --- |
 | Completed | The handler or artifact exists at the pinned commit and is reachable exactly as documented below | F-001 to F-012, F-014 |
-| In Development | The artifact exists and runs, but its own README declares unverified behaviours it does not yet prove | F-013 |
+| In Development | The artifact exists and runs, yet part of the surface it exists to verify still carries no assertion. For F-013 the warehouse shipment journey is now proven end to end by `test/e2e/shipment-flow.test.js`, so the unverified surface is the customer purchase journey plus the warehouse boundary and conflict cases (invalid payloads, duplicate SKU, insufficient inventory, repeated dispatch, unknown identifiers) | F-013 |
 | Approved / Proposed | Not used: no tracked file records an approved-but-unbuilt or proposed capability, and neither child README contains a roadmap | None |
 
-**Identifier conventions.** Feature identifiers are `F-XXX`; requirement identifiers are `F-XXX-RQ-YYY`, scoped to their feature so that `F-006-RQ-004` is the fourth requirement of Order Placement. Implementation consideration identifiers are `TC-` (technical constraint), `PR-` (performance), `SC-` (scalability), `SI-` (security) and `MR-` (maintenance), defined and mapped to features in section 2.4. Every claim is anchored to the child commit the parent pins — `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` for `services/customer-orders-api` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1` for `services/warehouse-catalogue-api` — per the scan contract in `README.md` line 9.
+**Identifier conventions.** Feature identifiers are `F-XXX`; requirement identifiers are `F-XXX-RQ-YYY`, scoped to their feature so that `F-006-RQ-004` is the fourth requirement of Order Placement. Implementation consideration identifiers are `TC-` (technical constraint), `PR-` (performance), `SC-` (scalability), `SI-` (security) and `MR-` (maintenance), defined and mapped to features in section 2.4. Every claim is anchored to the child commit the parent pins — `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` for `services/customer-orders-api` and `5f61e29f6a058770f6af42fd25647f0066ac60f9` for `services/warehouse-catalogue-api` — per the scan contract in `README.md` line 9.
 
 ### 2.1.2 F-001 Service Liveness Probe
 
@@ -779,22 +776,22 @@ The product is the union of the two pinned child services plus the verification 
 | Priority | Medium |
 | Status | In Development |
 | Implementing service | Both services |
-| Implementation | `services/customer-orders-api/tests/test_routes.py` (26 lines, 4 tests); `services/warehouse-catalogue-api/test/routes.test.js` (17 lines, 1 test) |
+| Implementation | `services/customer-orders-api/tests/test_routes.py` (26 lines, 4 tests); `services/warehouse-catalogue-api/test/routes.test.js` (17 lines, 1 test); `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` (235 lines, 1 journey) |
 
-**Overview.** Two independent suites supply the only executable evidence that the contracts hold. The Python suite drives the ASGI app in process through `TestClient` with no socket opened, and covers the health route, user registration, product creation and the unknown-product order rejection. The Node suite binds the app to an ephemeral port (`app.listen(0)`), calls `/health` over real TCP with the global `fetch`, and closes the server in a `finally` block.
+**Overview.** Three artifacts supply the only executable evidence that the contracts hold. The Python suite drives the ASGI app in process through `TestClient` with no socket opened, and covers the health route, user registration, product creation and the unknown-product order rejection. `test/routes.test.js` binds the app to an ephemeral port (`app.listen(0)`), calls `/health` over real TCP with the global `fetch`, and closes the server in a `finally` block. `test/e2e/shipment-flow.test.js` adds a third lane: it requires nothing under `src/`, reserving a free port through a `net` probe, spawning `src/index.js` as a child process with `PORT` set, polling `/health` inside a 10 s readiness budget, then driving five warehouse routes over loopback — intake, reservation, dispatch, shipment read-back and inventory read-back — before stopping the child with `SIGTERM` and a 5 s `SIGKILL` escalation.
 
-**Business value.** The suites are what makes the 13 route contracts regression-checkable at all; both pin the one contract the two services share, and the Python suite pins the three routes whose behaviour is easiest to break by accident.
+**Business value.** The suites are what makes the 13 route contracts regression-checkable at all; both pin the one contract the two services share, the Python suite pins the three routes whose behaviour is easiest to break by accident, and the journey test pins the entire warehouse success path from intake to dispatch.
 
 **User benefits.** A maintainer can run `pytest -q` in `services/customer-orders-api` and `npm test` in `services/warehouse-catalogue-api` with no external service, database or network dependency, and the documented commands are `README.md` lines 9–10 in each child.
 
-**Technical context.** Coverage is deliberately partial: 6 of the 51 requirements catalogued in 2.2 carry an assertion, and F-003, F-005, F-007, F-008, F-009, F-010, F-011, F-012 and F-014 are entirely unasserted. The Python suite must clear the shared module-level stores before each test (`setup_function`, lines 6–9) because the app, its models and its three dictionaries are import-time singletons. The Node suite has a single test and therefore needs no reset. One traceability note is recorded in section 1.2.3 and repeated here because it affects how coverage should be read: the comment at `test/routes.test.js` lines 5–6 claims the tests focus on "the health route and a single validation contract", but the file contains one test, the health probe. Both child READMEs declare their gaps explicitly in a `## Deliberate analysis gaps` section (line 13 in each).
+**Technical context.** Coverage is deliberately partial: 12 of the 51 requirements catalogued in 2.2 carry an assertion, and F-003, F-005, F-007 and F-014 are entirely unasserted. The Python suite must clear the shared module-level stores before each test (`setup_function`, lines 6–9) because the app, its models and its three dictionaries are import-time singletons. The Node journey test does write both Maps, but it needs no reset hook: it never requires `src/`, so the state it mutates belongs to a child process it spawns, addresses over loopback and tears down, and isolation comes from process lifecycle rather than from clearing state. Two documentation notes affect how coverage should be read. The comment at `test/routes.test.js` lines 5–6 still overstates its own file, claiming the tests focus on "the health route and a single validation contract", yet that file contains exactly one test, the health probe. The warehouse README now understates its package in the other direction: `README.md` line 13 states "Only the health route is currently tested", although `test/e2e/shipment-flow.test.js` exercises five of the six warehouse routes and asserts the decremented quantity.
 
 | Dependency | Detail |
 | --- | --- |
-| Prerequisite features | F-001 is asserted by both suites; F-002, F-004 and F-006 are asserted by the Python suite and must keep their documented contract for those tests to hold |
-| System dependencies | pytest 8.3.4 with httpx 0.28.1 (the client behind `TestClient`); a Node.js runtime providing the built-in test runner used by `npm test` and a global `fetch` — neither an `engines` constraint nor a lockfile constrains the Node version |
-| External dependencies | None beyond loopback: the Node test opens a local ephemeral port, and no suite calls a third-party service |
-| Integration requirements | `pytest -q` must be run with `services/customer-orders-api` on the import path so `app.main` resolves, since `app/__init__.py` exists only to make the package importable; there is no `conftest.py`, `pytest.ini` or `pyproject.toml` in the checkout |
+| Prerequisite features | F-001 is asserted by both suites; F-002, F-004 and F-006 are asserted by the Python suite, and F-008 to F-012 by the warehouse journey test, so each must keep its documented contract for those assertions to hold |
+| System dependencies | pytest 8.3.4 with httpx 0.28.1 (the client behind `TestClient`); a Node.js runtime providing the built-in test runner used by `npm test`, a global `fetch`, and the `child_process.spawn`, `net`, `AbortSignal.timeout` and `AbortSignal.any` APIs the journey relies on — neither an `engines` constraint nor a lockfile constrains the Node version, although those APIs place the effective floor at Node 20.3 or later |
+| External dependencies | None beyond loopback: the in-process test binds a local ephemeral port and the journey test reserves one for the child it spawns; no suite calls a third-party service |
+| Integration requirements | `pytest -q` must be run with `services/customer-orders-api` on the import path so `app.main` resolves, since `app/__init__.py` exists only to make the package importable; there is no `conftest.py`, `pytest.ini` or `pyproject.toml` in the checkout. `npm test` runs `node --test`, which discovers both files under `test/` and executes them in separate processes |
 
 ### 2.1.15 F-014 Interactive API Documentation
 
@@ -824,14 +821,13 @@ The product is the union of the two pinned child services plus the verification 
 | External dependencies | None declared in the repository; the documentation surface adds no dependency beyond FastAPI |
 | Integration requirements | Plain HTTP GET on the same host and port as the API — `127.0.0.1:8000` under the documented uvicorn command; the warehouse service on its own port has no corresponding routes |
 
-
 ## 2.2 Functional Requirements
 
 ### 2.2.1 Conventions and Coverage Summary
 
 Every requirement below is expressed as an observable HTTP exchange or, for F-013, an observable command result, so each acceptance criterion can be asserted without inspecting internals. Requirement identifiers are scoped to their feature: `F-006-RQ-004` is the fourth requirement of Order Placement. Requirement priority uses MoSCoW, applied against the feature's own contract rather than an external business document: `Must-Have` is a behaviour the feature cannot satisfy its purpose without, `Should-Have` is a behaviour the code deliberately implements but that a caller could work around, and `Could-Have` is a documented property that no workflow depends on. Complexity rates the difficulty of verifying the requirement as specified — `Low` for a single request and status assertion, `Medium` where state must be primed across two or more calls or where floating-point, ordering or identifier behaviour must be pinned, `High` where verification needs concurrency or process-lifecycle control that the delivered suites do not provide.
 
-The catalog holds 51 requirements: 39 Must-Have, 10 Should-Have and 2 Could-Have. Six carry a passing assertion in the delivered suites; the remaining 45 are unasserted and are traceable to the declared gaps in `services/customer-orders-api/README.md` line 13 and `services/warehouse-catalogue-api/README.md` line 13. Section 2.5 records the requirement-by-requirement traceability.
+The catalog holds 51 requirements: 39 Must-Have, 10 Should-Have and 2 Could-Have. Twelve carry a passing assertion in the delivered suites; the remaining 39 are unasserted and are traceable to the declared gaps in `services/customer-orders-api/README.md` line 13 and `services/warehouse-catalogue-api/README.md` line 13 — with the caveat recorded in 2.1.14 that the warehouse README understates what its suite now exercises. Section 2.5 records the requirement-by-requirement traceability.
 
 | Feature | Requirements | Asserted by a test | Unasserted |
 | --- | --- | --- | --- |
@@ -842,15 +838,15 @@ The catalog holds 51 requirements: 39 Must-Have, 10 Should-Have and 2 Could-Have
 | F-005 Product Catalogue Browsing | 3 | 0 | 3 |
 | F-006 Order Placement with Stock Decrement | 6 | 1 | 5 |
 | F-007 Order Retrieval | 3 | 0 | 3 |
-| F-008 Inventory Intake by SKU | 5 | 0 | 5 |
-| F-009 Inventory Listing | 3 | 0 | 3 |
-| F-010 Shipment Creation with Inventory Reservation | 6 | 0 | 6 |
-| F-011 Shipment Retrieval | 3 | 0 | 3 |
-| F-012 Shipment Dispatch | 3 | 0 | 3 |
+| F-008 Inventory Intake by SKU | 5 | 1 | 4 |
+| F-009 Inventory Listing | 3 | 1 | 2 |
+| F-010 Shipment Creation with Inventory Reservation | 6 | 2 | 4 |
+| F-011 Shipment Retrieval | 3 | 1 | 2 |
+| F-012 Shipment Dispatch | 3 | 1 | 2 |
 | F-013 Automated Route Verification | 4 | 0 | 0 |
 | F-014 Interactive API Documentation | 2 | 0 | 2 |
 
-F-013's four requirements describe the harness itself, so they are verified by running the harness rather than asserted by a test; its `Unasserted` figure of 0 is recorded for that reason and should not be read as coverage of the other features.
+F-013's four requirements describe the harness itself, so they are verified by running the harness rather than asserted by a test; its `Unasserted` figure of 0 is recorded for that reason and should not be read as coverage of the other features. The warehouse rows trace to the single journey in `test/e2e/shipment-flow.test.js`, which asserts the happy path of each of those five features and none of their rejection paths.
 
 ### 2.2.2 F-001 Service Liveness Probe — Requirements
 
@@ -1157,20 +1153,20 @@ F-013's four requirements describe the harness itself, so they are verified by r
 | Req ID | Description | Acceptance Criteria | Priority |
 | --- | --- | --- | --- |
 | F-013-RQ-001 | The order service's suite runs and passes on demand. | `pytest -q` executed in `services/customer-orders-api` reports four passing tests and no failures after `pip install -r requirements.txt`. | Must-Have |
-| F-013-RQ-002 | The warehouse service's suite runs against a real listener and cleans up. | `npm test` executed in `services/warehouse-catalogue-api` reports one passing test, having bound `app.listen(0)`, asserted `/health` over HTTP and closed the server in a `finally` block. | Must-Have |
+| F-013-RQ-002 | The warehouse service's suite runs against a real listener and cleans up. | `npm test` executed in `services/warehouse-catalogue-api` reports two passing tests. One binds `app.listen(0)`, asserts `/health` over HTTP and closes the server in a `finally` block; the other spawns `src/index.js` on a port the parent reserved, drives the five warehouse routes end to end over loopback, and tears the child down with `SIGTERM` plus a `SIGKILL` escalation. | Must-Have |
 | F-013-RQ-003 | Python tests start from empty stores. | Each test in `tests/test_routes.py` runs after `setup_function` clears `users`, `products` and `orders`, so no test depends on another's state. | Must-Have |
 | F-013-RQ-004 | Unverified behaviour is documented rather than implied to be covered. | Each child README retains a `## Deliberate analysis gaps` section naming the behaviours its suite does not prove. | Should-Have |
 
 | Req ID | Input Parameters | Output / Response | Complexity |
 | --- | --- | --- | --- |
 | F-013-RQ-001 | `pytest -q` in the order-service directory with its dependencies installed | Exit status 0 and a report of 4 passed tests | Low |
-| F-013-RQ-002 | `npm test` in the warehouse-service directory with `node_modules` installed | Exit status 0 and a report of 1 passing test | Medium — the test owns a real socket's lifecycle, so port binding and teardown must both succeed |
+| F-013-RQ-002 | `npm test` in the warehouse-service directory with `node_modules` installed | Exit status 0 and a report of 2 passing tests: the in-process health probe and the shipment journey against a spawned child, which is stopped before the run reports | Medium — the tests own a real socket's lifecycle, so port binding, child readiness, five request round trips and teardown must all succeed |
 | F-013-RQ-003 | Test execution order, including repeated runs in one session | Identical results on every run with no cross-test contamination | Low |
 | F-013-RQ-004 | Inspection of both child READMEs | A `## Deliberate analysis gaps` heading in each, enumerating named gaps | Low |
 
-**Performance criteria.** No target declared. Both suites are small enough to run in a single process each: the Python suite opens no socket, and the Node suite binds one ephemeral port and closes it within the test. Neither suite contacts an external host, so runtime does not depend on network availability.
+**Performance criteria.** No target declared. The Python suite runs in a single process and opens no socket. On the Node side the health probe binds one ephemeral port and closes it within the test, while the journey test adds process start-up and a bounded readiness poll before its five requests, completing in well under a second on the measured host. Neither suite contacts an external host, so runtime does not depend on network availability.
 
-**Data requirements.** The Python suite mutates the shared module-level stores and must reset them per test; the Node suite relies on a Map that starts empty in the fresh process started by `node --test`. Requirement coverage currently stands at 6 of 51 requirements, with 4 of 13 routes asserted.
+**Data requirements.** The Python suite mutates the shared module-level stores and must reset them per test. The Node health probe reads nothing. The journey test writes both Maps of the child process it spawns — an inventory item and a shipment — and asserts the reserved quantity of 6 after dispatch; it needs no reset because the child's state dies with the process. Requirement coverage currently stands at 12 of 51 requirements, with 10 of 13 routes asserted.
 
 ### 2.2.15 F-014 Interactive API Documentation — Requirements
 
@@ -1193,7 +1189,6 @@ F-013's four requirements describe the harness itself, so they are verified by r
 
 **Data requirements.** Reads no store. The schema describes the three Pydantic request models but no response models, and the warehouse service contributes nothing because Express registers no documentation route.
 
-
 ## 2.3 Feature Relationships
 
 ### 2.3.1 Feature Dependency Map
@@ -1209,12 +1204,12 @@ Dependencies below are read from the two source files, not inferred. An edge `A 
 | F-005 Product Catalogue Browsing | F-004 (data); optional for an empty read | F-006, F-014 | Reads the `products` dictionary; supplies identifiers to F-006 |
 | F-006 Order Placement with Stock Decrement | F-004, and F-005 as the discovery route for `product_id` | F-007, F-013, F-014 | Mutates the stored product's `stock`; writes the `orders` dictionary |
 | F-007 Order Retrieval | F-006 | F-014 | Reads the `orders` dictionary |
-| F-008 Inventory Intake by SKU | None | F-009, F-010 | Shared `inventory` Map and the caller-supplied SKU space |
-| F-009 Inventory Listing | F-008 (data); reflects F-010 decrements | None | Reads the `inventory` Map, whose item objects F-010 mutates in place |
-| F-010 Shipment Creation with Inventory Reservation | F-008 | F-011, F-012 | Mutates the `inventory` item; writes the `shipments` Map |
-| F-011 Shipment Retrieval | F-010 | F-012 | Reads the `shipments` Map |
-| F-012 Shipment Dispatch | F-010, and F-011 as the observation route for status | None | Mutates the `shipments` record in place |
-| F-013 Automated Route Verification | F-001 (both services), F-002, F-004, F-006 | None | Asserts the documented contracts of the four covered routes |
+| F-008 Inventory Intake by SKU | None | F-009, F-010, F-013 | Shared `inventory` Map and the caller-supplied SKU space |
+| F-009 Inventory Listing | F-008 (data); reflects F-010 decrements | F-013 | Reads the `inventory` Map, whose item objects F-010 mutates in place |
+| F-010 Shipment Creation with Inventory Reservation | F-008 | F-011, F-012, F-013 | Mutates the `inventory` item; writes the `shipments` Map |
+| F-011 Shipment Retrieval | F-010 | F-012, F-013 | Reads the `shipments` Map |
+| F-012 Shipment Dispatch | F-010, and F-011 as the observation route for status | F-013 | Mutates the `shipments` record in place |
+| F-013 Automated Route Verification | F-001 (both services), F-002, F-004, F-006, and F-008 to F-012 | None | Asserts the documented contracts of ten routes across both services: four through the Python suite, six through the two Node files |
 | F-014 Interactive API Documentation | F-001 to F-007 | None | Reads route and model metadata at request time; stores nothing |
 
 ```mermaid
@@ -1255,6 +1250,11 @@ flowchart TB
     F013 --> F002
     F013 --> F004
     F013 --> F006
+    F013 --> F008
+    F013 --> F009
+    F013 --> F010
+    F013 --> F011
+    F013 --> F012
     F014 --> F001O
     F014 --> F002
     F014 --> F003
@@ -1275,10 +1275,10 @@ The image of that graph is the section's central structural finding: the Orders 
 | Uniform liveness contract | External probe, both services | One `GET /health` definition usable against either base URL, returning exactly `{"status": "ok"}` | `app/main.py` lines 21–23; `src/server.js` line 8 |
 | Framework documentation surface | Developer tools, F-014 | OpenAPI 3 schema at `/openapi.json` and Swagger UI at `/docs`, generated by FastAPI with no repository configuration | `app/main.py` line 5 |
 | JSON body parsing | Client and the warehouse service | `express.json()` mounted before every route, so `req.body` is populated only for JSON content types; a non-JSON request reaches the guards with all fields absent and is rejected with 400 | `src/server.js` line 3 |
-| Test-harness-to-application | F-013 and the two apps | In-process ASGI invocation through `TestClient` for Python, so no socket is opened; a real ephemeral listener plus global `fetch` for Node | `tests/test_routes.py` line 4; `test/routes.test.js` lines 8–16 |
-| Source-control composition | Parent repository and both child services | Two gitlinks resolved at the commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1` by `git submodule update --init` or `git clone --recurse-submodules` | `.gitmodules` lines 1–6; `README.md` line 9 |
+| Test-harness-to-application | F-013 and the two apps | In-process ASGI invocation through `TestClient` for Python, so no socket is opened; an in-process ephemeral listener plus global `fetch` for the Node health probe; and a spawned `src/index.js` child addressed over loopback for the Node shipment journey | `tests/test_routes.py` line 4; `test/routes.test.js` lines 8–16; `test/e2e/shipment-flow.test.js` lines 23–137 |
+| Source-control composition | Parent repository and both child services | Two gitlinks resolved at the commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9` by `git submodule update --init` or `git clone --recurse-submodules` | `.gitmodules` lines 1–6; `README.md` line 9 |
 
-**The absent integration.** No integration point joins the two services to each other. A repository-wide search finds no outbound HTTP client, message queue, shared cache, database, file exchange or scheduler in either service; the only `fetch` in the checkout is the warehouse suite's health probe against its own listener (`test/routes.test.js` line 11). Consequently the client is the sole integrator of the two ledgers: it must call `POST /orders` on the order service to reserve order-service stock and, separately, `POST /shipments` on the warehouse service to reserve warehouse inventory. Nothing compares the two results, and neither service can detect that the other has diverged.
+**The absent integration.** No integration point joins the two services to each other. A repository-wide search finds no outbound HTTP client, message queue, shared cache, database, file exchange or scheduler in either service; the only `fetch` calls in the checkout are the warehouse suite's self-addressed ones — a readiness poll and five journey requests against the child it spawns (`test/e2e/shipment-flow.test.js` lines 83–231), plus the health probe against its own in-process listener (`test/routes.test.js` line 11). Consequently the client is the sole integrator of the two ledgers: it must call `POST /orders` on the order service to reserve order-service stock and, separately, `POST /shipments` on the warehouse service to reserve warehouse inventory. Nothing compares the two results, and neither service can detect that the other has diverged.
 
 ### 2.3.3 Shared Components
 
@@ -1294,7 +1294,7 @@ Sharing is entirely intra-service. The two services share no file, module, packa
 | `FastAPI` app instance | `app/main.py` line 5 | F-001 to F-007, F-014, F-013 | One app object carries every order-service route and mounts the documentation surface; the Python suite imports it directly as a module-level singleton |
 | `inventory` Map | `src/server.js` line 5 | F-008, F-009, F-010 | The intake write target is the same object F-010 decrements in place and F-009 serializes, so reservation visibility requires no update route |
 | `shipments` Map | `src/server.js` line 6 | F-010, F-011, F-012 | Its `size` also derives the `SHP-` identifier, coupling identifier generation to the collection itself |
-| `express()` app instance | `src/server.js` line 2 | F-001, F-008 to F-012, F-013 | One app object carries every warehouse route and is exported at line 53 for both `src/index.js` and the test suite |
+| `express()` app instance | `src/server.js` line 2 | F-001, F-008 to F-012, F-013 | One app object carries every warehouse route and is exported at line 53 for `src/index.js` and for the in-process probe in `test/routes.test.js`; the journey test reaches it only through the spawned child's listener |
 | `express.json()` body parser | `src/server.js` line 3 | F-008, F-010, F-012 | The three body-consuming routes depend on this single mount for `req.body`; the read routes do not use it |
 
 ### 2.3.4 Common Services
@@ -1303,7 +1303,7 @@ Four behaviours are used identically by several features rather than by one, and
 
 | Common service | Where implemented | Features relying on it | Consequence |
 | --- | --- | --- | --- |
-| Liveness contract | `app/main.py` lines 21–23; `src/server.js` line 8 | F-001 on both services, F-013, F-014 | Two independent implementations of one body shape; a change to either alone breaks the uniformity that F-001-RQ-003 asserts |
+| Liveness contract | `app/main.py` lines 21–23; `src/server.js` line 8 | F-001 on both services, F-013, F-014 | Two independent implementations of one body shape; a change to either alone breaks the uniformity that F-001-RQ-003 asserts. The Node journey test also polls this contract as its readiness gate before issuing any request |
 | Success-status convention | `status_code=201` decorators at `app/main.py` lines 25, 40, 50; explicit `res.status(201)` at `src/server.js` lines 18, 35 | F-002, F-004, F-006, F-008, F-010 | Every creation returns 201 on both services; every read returns 200 implicitly or explicitly |
 | Error envelope | FastAPI `HTTPException`, producing a `detail` field; Express handlers returning `{error: "<message>"}` | F-002, F-003, F-004, F-006, F-007 on the Python side; F-008, F-010, F-011, F-012 on the Node side | A client that integrates both services must parse two rejection shapes for the same class of failure, which is the most visible cost of the absent shared component |
 | Server-side identifier generation | `uuid.uuid4` at `app/main.py` lines 29, 42, 60; `SHP-${shipments.size + 1}` at `src/server.js` line 32 | F-002, F-004, F-006; F-010 | Both services take identity generation away from the caller, but by incompatible schemes: random UUIDs on one side, a sequential counter derived from collection size on the other |
@@ -1320,7 +1320,6 @@ Three relationships a reader would reasonably expect are absent from the code, a
 
 The practical effect on the feature catalog is that F-001 through F-007 and F-008 through F-012 compose only at the client, and no requirement in 2.2 can be satisfied by a single request that spans both services.
 
-
 ## 2.4 Implementation Considerations
 
 ### 2.4.1 Register Conventions
@@ -1336,7 +1335,7 @@ Implementation considerations are recorded as five registers: `TC` for technical
 | TC-03 | The two services emit incompatible error envelopes for the same classes of failure — a FastAPI `detail` field on one side, an `error` string on the other. | F-002, F-003, F-004, F-006, F-007, F-008, F-010, F-011, F-012 | `HTTPException` at `app/main.py` lines 28, 37, 54, 56, 58, 72; `res.status(...).json({ error: ... })` at `src/server.js` lines 13, 15, 26, 28, 30, 40, 46, 47 |
 | TC-04 | Validation is asymmetric. The Python side depends entirely on Pydantic type coercion with no custom validators; the Node side hand-checks payloads with early-return guard clauses. | F-002 to F-012 | Three unvalidated models at `app/main.py` lines 8–19 with `EmailStr` imported and unused at line 2; guards at `src/server.js` lines 12 and 27 |
 | TC-05 | No identifier space is shared between the services: the order service mints UUID product identifiers, the warehouse service keys on caller-supplied SKUs, and no mapping exists. | F-004, F-006, F-008, F-010 | `str(uuid4())` at `app/main.py` line 42 versus `const { sku, ... } = req.body` at `src/server.js` line 11 |
-| TC-06 | The documented warehouse start command does not serve traffic: `npm start` runs `node src/server.js`, which only exports the app at line 53, while the only `listen` call is in `src/index.js` line 3, which no script references. | F-001, F-008 to F-013 | `package.json` line 5; `src/server.js` line 53; `src/index.js` line 3 |
+| TC-06 | The documented warehouse start command does not serve traffic: `npm start` runs `node src/server.js`, which only exports the app at line 53, while the only product-code `listen` call is in `src/index.js` line 3, which no script references. | F-001, F-008 to F-013 | `package.json` line 5; `src/server.js` line 53; `src/index.js` line 3 |
 | TC-07 | The order service's bind address and port exist only in its README; no configuration, environment variable or settings file expresses them. | F-001 to F-007 | `services/customer-orders-api/README.md` line 7; `PORT` is the only environment variable read anywhere in the checkout, at `src/index.js` line 2 |
 | TC-08 | Five direct dependencies are pinned exactly — four with `==` in one runtime-and-test file, one exact npm version — with no npm lockfile, no hashes and no `engines` field, so transitive versions are unconstrained. | All features | `requirements.txt` lines 1–4; `package.json` lines 6–7 |
 | TC-09 | No CORS policy, TLS termination, reverse proxy or rate limiter is configured, so both services are plain-HTTP, same-origin-only endpoints. | All features | No CORS middleware, certificate or proxy configuration in either source tree |
@@ -1380,32 +1379,31 @@ The repository declares no latency, throughput, concurrency or response-size tar
 | ID | Maintenance requirement | Applies to | Evidence |
 | --- | --- | --- | --- |
 | MR-01 | All behaviour of each service lives in one module (`app/main.py` at 73 lines, `src/server.js` at 53 lines), so every handler change touches the same file that constructs the app and declares the stores. | All features | File inventory: `app/__init__.py` is 0 bytes and `src/index.js` is 3 lines, leaving one substantive module per service |
-| MR-02 | Test validity depends on resetting import-time singletons: the Python suite must clear all three stores before each test, and any new stateful test must do the same. | F-013, and any future test of F-002 to F-007 | `setup_function` at `tests/test_routes.py` lines 6–9 |
-| MR-03 | Coverage is a maintained commitment, not a guarantee: 6 of 51 requirements are asserted, and the 12 declared gaps are the mechanism by which the rest stay visible to reviewers. | F-013, and all unasserted requirements | Child `README.md` line 13 in each service; section 2.5.3 |
+| MR-02 | Test validity depends on resetting import-time singletons: the Python suite must clear all three stores before each test, and any new stateful test must do the same. The Node journey test sidesteps the question by mutating only a child process's stores. | F-013, and any future test of F-002 to F-007 | `setup_function` at `tests/test_routes.py` lines 6–9; `test/e2e/shipment-flow.test.js` lines 23–137 |
+| MR-03 | Coverage is a maintained commitment, not a guarantee: 12 of 51 requirements are asserted, and the declared gaps plus the 27 residual requirements are the mechanism by which the rest stay visible to reviewers. The warehouse README's own gap list is itself out of date, so it can no longer be read as the full statement of what that suite does not prove. | F-013, and all unasserted requirements | `test/e2e/shipment-flow.test.js`; child `README.md` line 13 in each service; sections 2.5.3 and 2.6.1 |
 | MR-04 | Diagnosis is manual: no logging framework, request log, metric or trace exists, so the only runtime signal is the single startup line on the Node side. | All features | `console.log` at `src/index.js` line 3; no logger dependency in either manifest |
-| MR-05 | Delivery is manual: no CI workflow, container asset, migration, environment file or npm lockfile exists, so dependency auditing and deployment repeat by hand. | All features | Full tracked file inventory: 12 files across the parent and both children |
+| MR-05 | Delivery is manual: no CI workflow, container asset, migration, environment file or npm lockfile exists, so dependency auditing and deployment repeat by hand. | All features | Full tracked file inventory: 14 files across the parent and both children |
 | MR-06 | A documented command is wrong, which is a standing maintenance trap: the warehouse `start` script never reaches the bind, so `npm start` must be replaced by `node src/index.js` before the service serves traffic. | F-001, F-008 to F-013 | `package.json` line 5 versus `src/index.js` line 3; `services/warehouse-catalogue-api/README.md` line 7 |
 
 ### 2.4.7 Assumptions Register
 
 | ID | Assumption | Basis | Effect if it does not hold |
 | --- | --- | --- | --- |
-| A-01 | Behaviour is documented at the commits the parent pins, not at a branch head. | `README.md` line 9 states the expected scan behaviour; gitlinks record `04259f8` and `f9f72d1` | Any statement in 2.1 and 2.2 may not match a later commit |
+| A-01 | Behaviour is documented at the commits the parent pins, not at a branch head. | `README.md` line 9 states the expected scan behaviour; gitlinks record `04259f8` and `5f61e29` | Any statement in 2.1 and 2.2 may not match a later commit, and the warehouse child has already advanced once since its fixture commit |
 | A-02 | The parent repository owns no testable application behaviour of its own. | `README.md` line 3 | Features would be missing from the catalog for the parent |
 | A-03 | The order service runs on a Pydantic 2 runtime, since `model_dump` is called on a request model. | `app/main.py` line 43; `requirements.txt` line 1 pins FastAPI 0.115.6 without pinning Pydantic | Under Pydantic 1 the product-creation handler would fail at line 43 |
-| A-04 | The Node runtime supplies the built-in test runner used by `npm test` and a global `fetch`. | `package.json` line 5; `test/routes.test.js` lines 1, 11; no `engines` field constrains the version | On an older runtime `npm test` cannot start and no suite exists on that side |
+| A-04 | The Node runtime supplies the built-in test runner used by `npm test`, a global `fetch`, and the `child_process`, `net` and `AbortSignal` APIs the journey test uses. | `package.json` line 5; `test/routes.test.js` lines 1, 11; `test/e2e/shipment-flow.test.js` lines 3–5; no `engines` field constrains the version | On an older runtime `npm test` cannot start, and below Node 20.3 the journey test cannot build its abort signals |
 | A-05 | Callers send `Content-Type: application/json` for body-bearing warehouse routes. | `express.json()` at `src/server.js` line 3 populates `req.body` only for JSON content types | A non-JSON request is rejected as `invalid inventory payload` rather than a content-type error |
 | A-06 | Callers retain the identifiers returned by creation calls, because no listing route exists for orders or shipments. | `app/main.py` line 69 is the only order read; `src/server.js` line 38 the only shipment read | A lost identifier makes the record unreachable through the API |
 | A-07 | No latency, throughput or availability target exists to test against, so PR-01 stands in place of a performance objective. | No target in any tracked file | Any performance claim in this specification would need a source that does not exist |
 | A-08 | Request bodies that violate a Pydantic model contract are rejected by FastAPI's standard validation response, not by repository code. | No exception handler or validator is registered at `app/main.py` lines 1–19 | The exact status and body of those rejections would differ, changing the acceptance criteria in 2.2 for F-002-RQ-003, F-004-RQ-003 and F-003-RQ-003 |
 | A-09 | Feature priority is derived from the dependency structure of the two source files, because no tracked file states a business priority. | Section 2.3.1 dependency map | Priority ordering may not reflect an unstated commercial view |
 
-
 ## 2.5 Traceability Matrix
 
 ### 2.5.1 Feature-to-Implementation Traceability
 
-Every requirement in section 2.2 resolves to exactly one implementation site. The `Asserted` column counts requirements carrying a passing assertion; the 45 remaining requirements are accounted for individually in 2.5.3.
+Every requirement in section 2.2 resolves to exactly one implementation site. The `Asserted` column counts requirements carrying a passing assertion; the 39 remaining requirements are accounted for individually in 2.5.3.
 
 | Feature | Requirements | Implementation site | Asserted |
 | --- | --- | --- | --- |
@@ -1416,12 +1414,12 @@ Every requirement in section 2.2 resolves to exactly one implementation site. Th
 | F-005 Product Catalogue Browsing | F-005-RQ-001 to RQ-003 | `app/main.py` lines 46–48 | 0 of 3 |
 | F-006 Order Placement with Stock Decrement | F-006-RQ-001 to RQ-006 | `app/main.py` lines 50–67 | 1 of 6 |
 | F-007 Order Retrieval | F-007-RQ-001 to RQ-003 | `app/main.py` lines 69–73 | 0 of 3 |
-| F-008 Inventory Intake by SKU | F-008-RQ-001 to RQ-005 | `src/server.js` lines 10–19 | 0 of 5 |
-| F-009 Inventory Listing | F-009-RQ-001 to RQ-003 | `src/server.js` line 21 | 0 of 3 |
-| F-010 Shipment Creation with Inventory Reservation | F-010-RQ-001 to RQ-006 | `src/server.js` lines 23–36 | 0 of 6 |
-| F-011 Shipment Retrieval | F-011-RQ-001 to RQ-003 | `src/server.js` lines 38–42 | 0 of 3 |
-| F-012 Shipment Dispatch | F-012-RQ-001 to RQ-003 | `src/server.js` lines 44–51 | 0 of 3 |
-| F-013 Automated Route Verification | F-013-RQ-001 to RQ-004 | `tests/test_routes.py`; `test/routes.test.js` | Self-verifying |
+| F-008 Inventory Intake by SKU | F-008-RQ-001 to RQ-005 | `src/server.js` lines 10–19 | 1 of 5 |
+| F-009 Inventory Listing | F-009-RQ-001 to RQ-003 | `src/server.js` line 21 | 1 of 3 |
+| F-010 Shipment Creation with Inventory Reservation | F-010-RQ-001 to RQ-006 | `src/server.js` lines 23–36 | 2 of 6 |
+| F-011 Shipment Retrieval | F-011-RQ-001 to RQ-003 | `src/server.js` lines 38–42 | 1 of 3 |
+| F-012 Shipment Dispatch | F-012-RQ-001 to RQ-003 | `src/server.js` lines 44–51 | 1 of 3 |
+| F-013 Automated Route Verification | F-013-RQ-001 to RQ-004 | `tests/test_routes.py`; `test/routes.test.js`; `test/e2e/shipment-flow.test.js` | Self-verifying |
 | F-014 Interactive API Documentation | F-014-RQ-001 to RQ-002 | `app/main.py` line 5 | 0 of 2 |
 
 ### 2.5.2 Asserted Requirements
@@ -1434,6 +1432,12 @@ Every requirement in section 2.2 resolves to exactly one implementation site. Th
 | F-002-RQ-001 | `test_register_route_creates_user` | `tests/test_routes.py` lines 14–17 | Status 201 and the echoed `email`; the presence or format of `id` is not asserted |
 | F-004-RQ-001 | `test_product_route_creates_product` | `tests/test_routes.py` lines 19–22 | Status 201 and the echoed `name`; `price` and `stock` are not asserted |
 | F-006-RQ-002 | `test_order_rejects_unknown_product` | `tests/test_routes.py` lines 24–26 | Status 404 for `product_id: "missing"`; the `detail` message is not asserted |
+| F-008-RQ-001 | `operator receives stock, reserves it in a shipment, dispatches it and reads both back` | `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` lines 140–163 | `POST /inventory` returns 201 with a body deep-equal to `{sku: 'SKU-1', name: 'Widget', quantity: 10, reorderLevel: 5}`, so the stored item is readable in the response and the reorder level arrived as the default |
+| F-009-RQ-003 | The same journey test | `test/e2e/shipment-flow.test.js` lines 217–231 | After a shipment reserves 4 of 10 units, `GET /inventory` returns a single item reporting `quantity: 6`, so the listing reflects a reservation made through another route |
+| F-010-RQ-001 | The same journey test | `test/e2e/shipment-flow.test.js` lines 165–181 | `POST /shipments` for 4 units of `SKU-1` to Berlin returns 201 with `id: 'SHP-1'` and `status: 'created'`, pinning the derived identifier and the initial state |
+| F-010-RQ-005 | The same journey test | `test/e2e/shipment-flow.test.js` lines 217–231 | The follow-up inventory read reports the SKU reduced from 10 to 6, so the reservation is observable outside the shipment response |
+| F-011-RQ-001 | The same journey test | `test/e2e/shipment-flow.test.js` lines 202–215 | `GET /shipments/SHP-1` returns 200 with the record as last written — `status: 'dispatched'` and `carrier: 'standard'` |
+| F-012-RQ-001 | The same journey test | `test/e2e/shipment-flow.test.js` lines 183–200 | `POST /shipments/SHP-1/dispatch` returns 200 with `status: 'dispatched'` and the default `carrier: 'standard'`, no body having been supplied |
 
 ### 2.5.3 Unasserted Requirements and Gap Disposition
 
@@ -1447,14 +1451,14 @@ Both child READMEs declare their gaps rather than leaving them implied. The tabl
 | F-005 | RQ-001, RQ-002, RQ-003 | None | All three — no catalogue-listing journey is named on either side |
 | F-006 | RQ-001, RQ-003, RQ-004, RQ-005, RQ-006 | "stock decrement and computed order totals" covers RQ-001 and RQ-005 | RQ-003 (non-positive quantity), RQ-004 (insufficient stock), RQ-006 (guard ordering) |
 | F-007 | RQ-001, RQ-002, RQ-003 | None | All three — order retrieval is not named as a gap |
-| F-008 | RQ-001, RQ-002, RQ-003, RQ-004, RQ-005 | "receiving inventory" covers RQ-001 and RQ-002; "duplicate SKU" covers RQ-004 | RQ-003 (malformed payload rejection), RQ-005 (zero-quantity intake) |
-| F-009 | RQ-001, RQ-002, RQ-003 | "verifying inventory decrement" covers RQ-003 | RQ-001 (ordering), RQ-002 (empty listing) |
-| F-010 | RQ-001, RQ-002, RQ-003, RQ-004, RQ-005, RQ-006 | "creating a shipment" covers RQ-001; "insufficient inventory" covers RQ-004; "verifying inventory decrement" covers RQ-005 | RQ-002 (unknown SKU), RQ-003 (invalid quantity), RQ-006 (optional destination) |
-| F-011 | RQ-001, RQ-002, RQ-003 | "retrieving the shipment" covers RQ-001 | RQ-002 (unknown identifier), RQ-003 (carrier absent before dispatch) |
-| F-012 | RQ-001, RQ-002, RQ-003 | "dispatching it" covers RQ-001; "repeated dispatch" covers RQ-003 | RQ-002 (unknown shipment identifier) |
+| F-008 | RQ-002, RQ-003, RQ-004, RQ-005 | "receiving inventory" covers RQ-002; "duplicate SKU" covers RQ-004 | RQ-003 (malformed payload rejection), RQ-005 (zero-quantity intake) |
+| F-009 | RQ-001, RQ-002 | None — the "verifying inventory decrement" gap is now closed by an assertion | RQ-001 (ordering), RQ-002 (empty listing) |
+| F-010 | RQ-002, RQ-003, RQ-004, RQ-006 | "insufficient inventory" covers RQ-004 | RQ-002 (unknown SKU), RQ-003 (invalid quantity), RQ-006 (optional destination) |
+| F-011 | RQ-002, RQ-003 | None — the "retrieving the shipment" gap is now closed by an assertion | RQ-002 (unknown identifier), RQ-003 (carrier absent before dispatch) |
+| F-012 | RQ-002, RQ-003 | "repeated dispatch" covers RQ-003 | RQ-002 (unknown shipment identifier) |
 | F-014 | RQ-001, RQ-002 | None | Both — the documentation surface is not named as a gap |
 
-Fifteen requirements carry no declared gap and no assertion. They are the residual verification debt of the checkout, and F-013-RQ-004 requires only that the declared gaps stay documented — it does not require the residual ones to be added.
+Twenty-seven requirements carry no declared gap and no assertion. They are the residual verification debt of the checkout, and F-013-RQ-004 requires only that the declared gaps stay documented — it does not require the residual ones to be added. The eight requirements that the declared gaps do name are F-002-RQ-002, F-003-RQ-002, F-006-RQ-001, F-006-RQ-005, F-008-RQ-002, F-008-RQ-004, F-010-RQ-004 and F-012-RQ-003.
 
 ### 2.5.4 Process Flow and Diagram References
 
@@ -1468,41 +1472,40 @@ No per-handler process flowchart exists in the repository or in this specificati
 
 ### 2.5.5 Requirement Version Tracking
 
-All requirements are at version 1.0 against the two pinned child commits. Neither child carries a tag or a second commit, and the parent holds a single commit, so no earlier version of any requirement exists to supersede.
+All requirements are at version 1.0 against the two pinned child commits. No repository carries a tag, the customer child holds a single commit and the warehouse child holds four, so no earlier version of any requirement exists to supersede.
 
 | Requirement scope | Version | Baseline of record | Supersedes |
 | --- | --- | --- | --- |
 | F-001 to F-007, F-014 (order service) | 1.0 | `services/customer-orders-api` at `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` | None — first recording |
-| F-001, F-008 to F-012 (warehouse service) | 1.0 | `services/warehouse-catalogue-api` at `f9f72d1c37091f8845e3e3727515fa713ebe20b1` | None — first recording |
-| F-013 (verification harness) | 1.0 | `tests/test_routes.py` and `test/routes.test.js` at the commits above | None — first recording |
+| F-001, F-008 to F-012 (warehouse service) | 1.0 | `services/warehouse-catalogue-api` at `5f61e29f6a058770f6af42fd25647f0066ac60f9` | None — first recording |
+| F-013 (verification harness) | 1.0 | `tests/test_routes.py`, `test/routes.test.js` and `test/e2e/shipment-flow.test.js` at the commits above | None — first recording |
 
-**Re-baseline trigger.** The parent records both pins in its own tree, and a child history contains exactly one commit each, so changing either gitlink is the sole event that can invalidate this matrix. If a child advances, the affected requirement rows in 2.1, 2.2 and 2.5 must be re-derived from the new commit before any acceptance criterion is relied on; the priority and status figures in 2.1.1 carry the same dependency.
-
+**Re-baseline trigger.** The parent records both pins in its own tree, so the gitlink — not a branch head — is the sole anchor of this matrix. The warehouse child has already advanced three commits past its fixture (`14520ca` adds the end-to-end shipment test, `a3125c1` hardens it, `5f61e29` corrects its header comment) and the parent gitlink moved with each advance, which is precisely the event this rule anticipates: a child commit on its own does not invalidate the matrix, a moved pin does. Should either gitlink change again, the affected requirement rows in 2.1, 2.2 and 2.5 must be re-derived from the new commit before any acceptance criterion is relied on; the priority and status figures in 2.1.1 carry the same dependency.
 
 ## 2.6 Coverage Reconciliation
 
 ### 2.6.1 Consolidated Coverage Arithmetic
 
-Three counts appear across sections 2.2, 2.4 and 2.5 — 51 requirements, 6 asserted, 45 carrying no assertion. This sub-section consolidates them into one reconciliation so that no reader has to re-derive a total. The four categories below are mutually exclusive and exhaustive.
+Three counts appear across sections 2.2, 2.4 and 2.5 — 51 requirements, 12 asserted, 39 carrying no assertion. This sub-section consolidates them into one reconciliation so that no reader has to re-derive a total. The four categories below are mutually exclusive and exhaustive.
 
 | Category | Count | Requirements |
 | --- | --- | --- |
-| Asserted by a passing test | 6 | F-001-RQ-001, F-001-RQ-002, F-001-RQ-003, F-002-RQ-001, F-004-RQ-001, F-006-RQ-002 |
+| Asserted by a passing test | 12 | F-001-RQ-001, F-001-RQ-002, F-001-RQ-003, F-002-RQ-001, F-004-RQ-001, F-006-RQ-002, F-008-RQ-001, F-009-RQ-003, F-010-RQ-001, F-010-RQ-005, F-011-RQ-001, F-012-RQ-001 |
 | Self-verifying by running the delivered harness | 4 | F-013-RQ-001 to F-013-RQ-004 |
-| No test, but named by a `## Deliberate analysis gaps` declaration | 14 | F-002-RQ-002; F-003-RQ-002; F-006-RQ-001, F-006-RQ-005; F-008-RQ-001, F-008-RQ-002, F-008-RQ-004; F-009-RQ-003; F-010-RQ-001, F-010-RQ-004, F-010-RQ-005; F-011-RQ-001; F-012-RQ-001, F-012-RQ-003 |
+| No test, but named by a `## Deliberate analysis gaps` declaration | 8 | F-002-RQ-002; F-003-RQ-002; F-006-RQ-001, F-006-RQ-005; F-008-RQ-002, F-008-RQ-004; F-010-RQ-004; F-012-RQ-003 |
 | No test and named by no declaration | 27 | F-002-RQ-003, F-002-RQ-004; F-003-RQ-001, F-003-RQ-003; F-004-RQ-002, F-004-RQ-003; F-005-RQ-001 to RQ-003; F-006-RQ-003, F-006-RQ-004, F-006-RQ-006; F-007-RQ-001 to RQ-003; F-008-RQ-003, F-008-RQ-005; F-009-RQ-001, F-009-RQ-002; F-010-RQ-002, F-010-RQ-003, F-010-RQ-006; F-011-RQ-002, F-011-RQ-003; F-012-RQ-002; F-014-RQ-001, F-014-RQ-002 |
 
 ### 2.6.2 Reconciliation of the Reported Figures
 
 | Figure as stated | Where it appears | Status and reconciliation |
 | --- | --- | --- |
-| "Six carry a passing assertion … the remaining 45 are unasserted" | Section 2.2.1 | Correct as a statement that 45 of 51 requirements are not asserted by a test, since F-013's four are verified by running the harness rather than by an assertion. The per-feature table in 2.2.1 records F-013 as `0` unasserted for the same reason, so its `Unasserted` column totals 41 rather than 45. |
-| "Fifteen requirements carry no declared gap and no assertion" | Section 2.5.3, closing sentence | Superseded. The residual category totals 27, as tabulated above; the per-feature breakdown in 2.5.3 remains correct, and this figure is the sum of its residual column. |
-| "12 declared coverage gaps" | Sections 1.2.3, 2.4.6 (MR-03) | Consistent: four gaps are named in `services/customer-orders-api/README.md` line 13 and eight in `services/warehouse-catalogue-api/README.md` line 13, and those twelve declarations account for the 14 requirements listed in the third category above. |
-| "6 of 51 requirements" | Sections 2.2.14, 2.5.1 | Consistent with the first category above. |
+| "Six carry a passing assertion … the remaining 45 are unasserted" | Section 2.2.1 | Superseded: the figures are now twelve and 39. Thirty-nine still holds as the count of requirements no test asserts, since F-013's four are verified by running the harness rather than by an assertion. The per-feature table in 2.2.1 records F-013 as `0` unasserted for the same reason, so its `Unasserted` column totals 35 rather than 39. |
+| "Fifteen requirements carry no declared gap and no assertion" | Section 2.5.3, closing sentence | Superseded. The residual category totals 27, as tabulated above and as the closing sentence of 2.5.3 now states; the per-feature breakdown in 2.5.3 remains correct, and this figure is the sum of its residual column. |
+| "12 declared coverage gaps" | Sections 1.2.3, 2.4.6 (MR-03) | Consistent as a count of declarations: four are named in `services/customer-orders-api/README.md` line 13 and eight in `services/warehouse-catalogue-api/README.md` line 13. They now account for 8 requirements rather than 14, because six of the requirements those declarations named are exercised by `test/e2e/shipment-flow.test.js`. |
+| "6 of 51 requirements" | Sections 2.2.14, 2.5.1 | Superseded: both sections now record 12 of 51, consistent with the first category above. |
+| "4 of 13 routes asserted" | Sections 1.2.3, 2.2.14 | Superseded: 10 of 13 — warehouse 6 of 6 through the two Node files, customer 4 of 7 through the Python suite. |
 
-The distribution matters for interpreting the catalog: 39 requirements are Must-Have, yet only five Must-Have requirements — F-001's three, F-002-RQ-001 and F-004-RQ-001 — are asserted. The twelve declared gaps name 14 requirements and leave 27 unaddressed, of which F-005, F-007 and F-014 account for eight and no workflow read-back path is covered at all.
-
+The distribution matters for interpreting the catalog: 39 requirements are Must-Have, yet only twelve of them — F-001's three, F-002-RQ-001, F-004-RQ-001, F-006-RQ-002, F-008-RQ-001, F-009-RQ-003, F-010-RQ-001, F-010-RQ-005, F-011-RQ-001 and F-012-RQ-001 — carry an assertion, and only one of those twelve, F-006-RQ-002, proves a rejection: the other eleven prove a happy path. The eight declared gaps name 8 requirements and leave 27 unaddressed, of which F-005, F-007 and F-014 account for eight. The shipment read-back path is now asserted through F-011-RQ-001, while the order read-back path (F-007) remains entirely uncovered.
 
 ## 2.7 References
 
@@ -1523,40 +1526,40 @@ The distribution matters for interpreting the catalog: 39 requirements are Must-
 
 **Warehouse Catalogue API.** The service that implements F-008 through F-012 and the warehouse half of F-001.
 
-- `services/warehouse-catalogue-api/README.md` — the self-description naming inventory intake, shipment creation, lookup and dispatch (line 3), the `npm install` and `npm start` commands (lines 5–7), the test command (lines 9–10), and the eight declared gaps (lines 12–13), including the statement that only the health route is tested.
+- `services/warehouse-catalogue-api/README.md` — the self-description naming inventory intake, shipment creation, lookup and dispatch (line 3), the `npm install` and `npm start` commands (lines 5–7), the test command (lines 9–10), and the eight declared gaps (lines 12–13). Its statement that "Only the health route is currently tested" is now stale: `test/e2e/shipment-flow.test.js` drives five of the six routes, so the README understates the package and its five-journey item no longer describes an open gap.
 - `services/warehouse-catalogue-api/package.json` — name, version and the `"private": true` flag (lines 2–4), the `start` and `test` scripts (line 5) that expose the entry-point mismatch, the single Express 4.21.2 pin (line 6), and the absent `type` and `engines` fields.
-- `services/warehouse-catalogue-api/src/` — the two-file implementation, where `server.js` exports the app and `index.js` performs the only port bind.
+- `services/warehouse-catalogue-api/src/` — the two-file implementation, where `server.js` exports the app and `index.js` performs the only product-code port bind.
 - `services/warehouse-catalogue-api/src/server.js` — the app and `express.json()` mount (lines 2–3), the two Maps (lines 5–6), all six route handlers with their guard clauses (lines 8–51), the `SHP-` identifier derivation (line 32), the one-way dispatch transition and carrier default (lines 44–51), and the export that no start script reaches (line 53).
 - `services/warehouse-catalogue-api/src/index.js` — the `process.env.PORT` override defaulting to 3000 (line 2) and the single `listen` call with its startup log (line 3).
 - `services/warehouse-catalogue-api/test/routes.test.js` — the one automated test with its ephemeral listener, global `fetch` and `finally` teardown (lines 7–17), and the coverage comment (lines 5–6) that overstates it relative to the file's actual content.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — the process-level journey (235 lines) that supplies the assertions on F-008-RQ-001, F-009-RQ-003, F-010-RQ-001, F-010-RQ-005, F-011-RQ-001 and F-012-RQ-001: the `net` probe reserving a free port (lines 27–34), the `spawn` of `src/index.js` with `PORT` (lines 36–40), the bounded readiness poll (lines 63–111), the five requests with their step-named failures (lines 140–231), and the `SIGTERM`-to-`SIGKILL` teardown (lines 115–132).
 
-**Git metadata.** Read through `git ls-tree`, `git log`, `git status` and line counts, not through a file in the checkout.
+**Git metadata.** Read through `git ls-tree`, `git log`, `git status`, `git submodule status` and line counts, not through a file in the checkout.
 
-- Parent and child Git metadata — the `160000` gitlink entries pinning `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1`; one commit in each child history and one in the parent (`395c1ce`); and the clean working trees apart from the untracked `__pycache__` the specification run produced, which was removed.
+- Parent and child Git metadata — the `160000` gitlink entries pinning `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9`; the single commit in the customer child history, the four commits in the warehouse child history (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`), and the parent's nine commits at HEAD `aa4d03b`; no tags in any repository; and the clean working trees apart from the untracked `__pycache__` the specification run produced, which was removed.
 
 **Related specification sections.** Internal cross-references only; no external web source was consulted for any claim in this section.
 
 - Section 1.2.1 — the current-system limitations that motivate the constraint, scalability and maintenance registers in 2.4.
 - Section 1.2.2 — the component inventory and the component flowchart referenced in 2.5.4.
-- Section 1.2.3 — the success criteria, the 13-route and 5-test counts, and the `test/routes.test.js` comment discrepancy restated in F-013.
+- Section 1.2.3 — the success criteria, the 13-route and 6-test counts, and the `test/routes.test.js` comment discrepancy restated in F-013.
 - Section 1.3.1 — the five supported workflows and the two-service sequence diagram referenced in 2.5.4.
 - Section 1.3.2 — the out-of-scope inventory that bounds which features could be catalogued at all.
 
 No external web sources were used. Every figure in 2.1, 2.2 and 2.5 derives from the files and Git metadata listed above, read at the pinned commits.
 
-
 # 3. Technology Stack
 
 ## 3.1 Programming Languages
 
-The checkout uses exactly two programming languages, one per child service, and nothing else. The parent repository owns no executable code: its three tracked files are `README.md` (prose), `.gitmodules` (Git config) and `.gitignore` (one line, `.DS_Store`). All executable behaviour lives in the two submodules pinned at `04259f8` (Customer Orders API) and `f9f72d1` (Warehouse Catalogue API).
+The checkout uses exactly two programming languages, one per child service, and nothing else. The parent repository owns no executable code: its three tracked files are `README.md` (prose), `.gitmodules` (Git config) and `.gitignore` (one line, `.DS_Store`). All executable behaviour lives in the two submodules pinned at `04259f8` (Customer Orders API) and `5f61e29` (Warehouse Catalogue API).
 
 **Language inventory by component.**
 
 | Language | Component | Source files and sizes | Declared runtime requirement |
 | --- | --- | --- | --- |
 | Python 3 | `services/customer-orders-api` | `app/main.py` (73 lines), `app/__init__.py` (0 bytes), `tests/test_routes.py` (26 lines) — 99 lines | None declared; effectively ≥ 3.9, the highest floor among the pinned packages |
-| JavaScript (CommonJS) | `services/warehouse-catalogue-api` | `src/server.js` (53 lines), `src/index.js` (3 lines), `test/routes.test.js` (17 lines) — 73 lines | None declared; effectively ≥ 20 for a stable `node:test` runner |
+| JavaScript (CommonJS) | `services/warehouse-catalogue-api` | `src/server.js` (53 lines), `src/index.js` (3 lines), `test/routes.test.js` (17 lines), `test/e2e/shipment-flow.test.js` (235 lines) — 308 lines | None declared; effectively ≥ 20.3, the release that supplies `AbortSignal.any` alongside a stable `node:test` runner |
 | Declarative only | Both services and the parent | `requirements.txt` (4 lines), `package.json` (8 lines), `.gitmodules` (6 lines), three `README.md` files (9, 13 and 13 lines) | Not applicable — no executable content |
 
 Both languages appear only at the application layer. There is no SQL, no shell script, no YAML manifest, no template language and no styling language anywhere in the checkout.
@@ -1564,7 +1567,7 @@ Both languages appear only at the application layer. There is no SQL, no shell s
 **Selection rationale.**
 
 - **Python 3 for the Customer Orders API.** The service is a declarative HTTP surface: three request shapes and seven handlers. Python with FastAPI lets the request schema be expressed as type-annotated `BaseModel` classes (`app/main.py` lines 8–19) that FastAPI validates and documents without a hand-written parser, and it lets Python's standard library supply identity (`from uuid import uuid4`, line 3) with no extra dependency. The qualification path is equally short: `from fastapi.testclient import TestClient` (`tests/test_routes.py` line 1) exercises the ASGI app in-process, so the four tests need no port and no server process.
-- **JavaScript on Node.js for the Warehouse Catalogue API.** One runtime dependency (`express`, `package.json` line 6) plus Node built-ins covers the service completely: `node:test` and `node:assert/strict` form the whole test harness (`test/routes.test.js` lines 1–2), the global `fetch` performs the HTTP call (line 11), and `Map` provides the two keyed stores (`src/server.js` lines 5–6). `devDependencies` is therefore empty (`package.json` line 7), and the service runs directly from source with no transpile or bundle step.
+- **JavaScript on Node.js for the Warehouse Catalogue API.** One runtime dependency (`express`, `package.json` line 6) plus Node built-ins covers the service and both of its test transports. `node:test` and `node:assert/strict` form the runner (`test/routes.test.js` lines 1–2), the global `fetch` performs every HTTP call (line 11), and `Map` provides the two keyed stores (`src/server.js` lines 5–6). The journey test reaches the remaining built-ins directly: `node:net` reserves a free port, `node:child_process.spawn` starts the service as a process of its own, and `AbortSignal.timeout` composed through `AbortSignal.any` bounds each readiness attempt and each request (`test/e2e/shipment-flow.test.js` lines 3–5, 86–91, 144). `devDependencies` is therefore empty (`package.json` line 7), and the service runs directly from source with no transpile or bundle step.
 - **No shared language between services.** The two services share no module, package, schema or identifier; the language split simply follows the two independent manifest files (`requirements.txt`, `package.json`). Section 1.2.2 records the same split as two single-module services.
 
 **Constraints and dependencies.**
@@ -1573,7 +1576,7 @@ Both languages appear only at the application layer. There is no SQL, no shell s
 | --- | --- | --- |
 | Neither interpreter version is pinned | A deployment can install any Python 3 or Node.js version the package managers resolve; the only floors come from upstream metadata | No `pyproject.toml`, `setup.py`, `runtime.txt`, `.python-version`, `.nvmrc` or `engines` field exists in the checkout; `package.json` has no `engines` key |
 | Python floor is transitive | `uvicorn==0.34.0` requires Python ≥ 3.9 (it dropped 3.8); FastAPI 0.115.6, pytest 8.3.4 and httpx 0.28.1 require ≥ 3.8, and FastAPI 0.115.6's classifiers stop at 3.12 — so 3.9–3.12 is the defensible band | `requirements.txt` lines 1–4; upstream package metadata |
-| Node floor is transitive and undocumented | The suite needs `node:test` (stable from Node.js 20) and a global `fetch` (enabled by default from Node.js 18); Express 4.21.2 declares only the historical `"node": ">= 0.10.0"` | `package.json` lines 1–8; `test/routes.test.js` lines 1–11 |
+| Node floor is transitive and undocumented | The suites need `node:test` (stable from Node.js 20) and a global `fetch` (default from Node.js 18), and the journey test adds `AbortSignal.any` (added in Node.js 20.3) together with `AbortSignal.timeout`, `node:net` and `child_process.spawn`, so 20.3 or later is the defensible floor; Express 4.21.2 declares only the historical `"node": ">= 0.10.0"` | `package.json` lines 1–8; `test/routes.test.js` lines 1–11; `test/e2e/shipment-flow.test.js` lines 3–5, 86–91, 144 |
 | Two runtimes mean two install paths | Any build or deployment step must satisfy pip and npm separately; there is no workspace, monorepo manifest or shared tool version | The only two manifests in the checkout are `requirements.txt` and `package.json` |
 | No compilation stage | "Build" reduces to dependency installation in both services; source is executed as written | `uvicorn app.main:app` targets source directly (`services/customer-orders-api/README.md` line 7); `npm start` and `npm test` invoke `node` on `.js` files (`package.json` line 5) |
 
@@ -1583,6 +1586,7 @@ Both languages appear only at the application layer. There is no SQL, no shell s
 - Python `dict` preserves insertion order, which is what makes `GET /products` return the catalogue in creation order (`app/main.py` lines 46–48); `Map` does the same for `GET /inventory` (`src/server.js` line 21).
 - Python accepts any `float` for `price` and any `int` for `stock`, and Pydantic applies no bounds (`app/main.py` lines 12–15), so negative values are valid.
 - JavaScript `Number.isInteger` rejects numeric strings, so `"5"` is a 400 rather than a coerced `5` (`src/server.js` lines 12 and 27); the `||` operator supplies defaults for `reorderLevel` (line 11) and `carrier` (line 49), so any falsy value is replaced.
+- JavaScript's `AbortSignal.any` and `AbortSignal.timeout` are what let the journey test bound a readiness attempt by whichever comes first, the 10 s deadline or a 2 s per-attempt ceiling (`test/e2e/shipment-flow.test.js` lines 86–91) — a language-level facility, not a test-library one.
 - Neither language brings cryptography into the runtime: no hashing, signing or token library exists in either ecosystem here, which is why the password is stored verbatim (`app/main.py` line 30) and the issued token is a formatted string rather than a signed artefact (`app/main.py` line 38) — SI-02 and SI-03.
 
 **Languages specified in the default stack that are not present.** Each was searched for across every tracked file and found absent:
@@ -1590,10 +1594,9 @@ Both languages appear only at the application layer. There is no SQL, no shell s
 | Language or platform target | Finding | Evidence |
 | --- | --- | --- |
 | TypeScript | No `.ts`, `.tsx`, `.jsx` file; `package.json` declares no build script, no `typescript` dependency and no `type` field | `package.json` lines 1–8 |
-| Swift (iOS), Kotlin (Android), Objective-C (macOS) | No file of any of these extensions; no `Package.swift`, `Podfile`, `build.gradle`, `*.xcodeproj` or `*.pbxproj` | Full tracked-file inventory: 13 files, extensions `.py`, `.js`, `.md`, `.txt`, `.json` |
+| Swift (iOS), Kotlin (Android), Objective-C (macOS) | No file of any of these extensions; no `Package.swift`, `Podfile`, `build.gradle`, `*.xcodeproj` or `*.pbxproj` | Full tracked-file inventory: 14 files, extensions `.py`, `.js`, `.md`, `.txt`, `.json` |
 | Client-side JavaScript for web, mobile or desktop (React, React Native, Electron) | No component, no UI entry point, no bundler configuration, no `react`/`react-dom`/`electron` dependency | `package.json` declares `express` only; no HTML, CSS or JSX file exists |
 | Shell scripting | The only commands in the repository are two-line run blocks inside `README.md`; there is no `.sh` file, `Makefile` or `Procfile` | Both child `README.md` files; no such file in the inventory |
-
 
 ## 3.2 Frameworks &amp; Libraries
 
@@ -1610,7 +1613,7 @@ Each service uses one HTTP framework and one test harness, and nothing else. The
 | pytest | `8.3.4` (exact pin, PyPI) | Test runner for `pytest -q`; supplies the `setup_function` hook that clears the three stores | `requirements.txt` line 3; `tests/test_routes.py` lines 6–9 |
 | httpx | `0.28.1` (exact pin, PyPI) | HTTP client that backs `TestClient`; no direct `httpx` import exists in the code | `requirements.txt` line 4; `tests/test_routes.py` line 1 |
 | Express | `4.21.2` (exact pin, npm) | The whole HTTP layer of the Warehouse Catalogue API: routing, `express.json()` body parsing, `res.status().json()` responses | `package.json` line 6; `src/server.js` lines 1–3, 8–51 |
-| Node.js built-ins | Shipped with the runtime | `node:test` and `node:assert/strict` (test harness), global `fetch` (test HTTP call), `Map` (both stores), `process` (port) | `test/routes.test.js` lines 1–2, 11; `src/server.js` lines 5–6; `src/index.js` line 2 |
+| Node.js built-ins | Shipped with the runtime | `node:test` and `node:assert/strict` (both Node files), global `fetch` (every HTTP call), `Map` (both stores), `process` (port), and the journey's process-spawning harness — `node:child_process.spawn`, `node:net` for the port probe, `node:path`, and `AbortSignal.timeout` composed through `AbortSignal.any` | `test/routes.test.js` lines 1–2, 11; `test/e2e/shipment-flow.test.js` lines 1–5, 27–40, 86–91, 144; `src/server.js` lines 5–6; `src/index.js` line 2 |
 | Python standard library | Shipped with the runtime | `uuid.uuid4` for every generated identifier | `app/main.py` line 3, used at lines 29, 42, 60 |
 
 **Compatibility requirements.** The pins are exact at the top level but the graph below them is resolved at install time, so the following constraints are the ones that actually decide whether the system runs:
@@ -1621,9 +1624,10 @@ Each service uses one HTTP framework and one test harness, and nothing else. The
 | FastAPI 0.115.6 pins Starlette to `>=0.40.0,<0.42.0` | Installing a Starlette outside that range breaks FastAPI import; nothing in the repository guards it | Upstream FastAPI 0.115.6 metadata; `requirements.txt` does not list Starlette |
 | `httpx==0.28.1` removed the deprecated `app=` argument; `TestClient` needs Starlette ≥ 0.37.2 | The exact httpx pin is only safe because FastAPI's Starlette floor is 0.40.0; downgrading Starlette independently would break the suite | `requirements.txt` line 4; upstream httpx 0.28 changelog and Starlette 0.37.2 release notes |
 | Every pinned Python package supports 3.8; `uvicorn==0.34.0` requires ≥ 3.9 | On Python 3.8 the install fails outright, and no file in the repository states the real floor | `requirements.txt` lines 1–4; upstream uvicorn 0.34.0 metadata |
-| Express 4.21.2 is a CommonJS package and the repository declares no `"type"` field, so `require()` is the only module style in use | Adding `"type": "module"` would break all three `.js` files at once | `package.json` lines 1–8; `require(...)` at `src/server.js` line 1, `src/index.js` line 1, `test/routes.test.js` lines 1–3 |
+| Express 4.21.2 is a CommonJS package and the repository declares no `"type"` field, so `require()` is the only module style in use | Adding `"type": "module"` would break all four `.js` files at once | `package.json` lines 1–8; `require(...)` at `src/server.js` line 1, `src/index.js` line 1, `test/routes.test.js` lines 1–3, `test/e2e/shipment-flow.test.js` lines 1–5 |
 | `express.json()` populates `req.body` only for `Content-Type: application/json` | A non-JSON body reaches the handlers with an empty body and is reported as `invalid inventory payload`, not as a media-type error | `src/server.js` line 3; recorded as assumption A-05 in 2.4.7 |
 | FastAPI validates request bodies itself and answers violations with its own error schema | Body-contract rejections never appear in repository code and do not use the `{ error: string }` envelope the Node service returns | No exception handler or validator is registered in `app/main.py` lines 1–19; assumption A-08 in 2.4.7; TC-03 in 2.4.2 |
+| The journey harness needs `AbortSignal.any` (Node.js 20.3) and a stable `node:test` runner (Node.js 20) | On an older runtime `npm test` either cannot start or fails while building the readiness attempt's composite signal | `test/e2e/shipment-flow.test.js` lines 86–91; `package.json` has no `engines` field; assumption A-04 in 2.4.7 |
 
 ```mermaid
 flowchart LR
@@ -1641,11 +1645,14 @@ flowchart LR
     NODETEST["node:test + node:assert/strict"]
     FETCH["global fetch"]
     BUILTIN["Map, process"]
+    SPAWNH["child_process.spawn + net"]
+    ABORT["AbortSignal.timeout + AbortSignal.any"]
   end
   MAIN["app/main.py — 7 handlers"]
   TESTS["tests/test_routes.py — 4 tests"]
   SERVER["src/server.js — 6 handlers"]
   TESTJS["test/routes.test.js — 1 test"]
+  E2EJS["test/e2e/shipment-flow.test.js — 1 journey"]
   INDEX["src/index.js — bind"]
   MAIN --> FASTAPI
   MAIN --> STDLIB
@@ -1662,6 +1669,11 @@ flowchart LR
   TESTJS --> NODETEST
   TESTJS --> FETCH
   TESTJS --> SERVER
+  E2EJS --> NODETEST
+  E2EJS --> FETCH
+  E2EJS --> SPAWNH
+  E2EJS --> ABORT
+  E2EJS --> INDEX
 ```
 
 The two subgraphs share no node: no library, module or identifier is common to both services.
@@ -1673,7 +1685,7 @@ The two subgraphs share no node: no library, module or identifier is common to b
 - **pytest for the Python suite.** The suite needs one reset hook and plain assertions; pytest supplies `setup_function` (`tests/test_routes.py` lines 6–9), which is the mechanism the whole Python suite depends on, because the app and its stores are import-time singletons (TC-02, MR-02).
 - **httpx even though no test imports it.** `TestClient` is a thin layer over httpx, so the exact httpx pin is what makes the suite's transport reproducible; pinning it is the reason the Starlette floor matters.
 - **Express for the warehouse service.** Express supplies the two things the service needs — a router and a JSON body parser — in one dependency (`src/server.js` lines 1–3), keeping `devDependencies` empty. The trade-off is that everything Express does not include is also absent: there is no validation library, no logger and no security middleware, so payload checks are hand-written guard clauses (`src/server.js` lines 12, 27) and no security headers or CORS policy exist (TC-09, SI-04).
-- **Node built-ins instead of a test framework and HTTP client.** `node:test` plus `node:assert/strict` replaces Jest/Mocha, and the global `fetch` replaces supertest/axios; the suite consequently asserts against a real TCP listener on an ephemeral port (`app.listen(0)` at `test/routes.test.js` line 8). This keeps the dependency surface at exactly one package but ties the toolchain to a Node.js version new enough for a stable runner.
+- **Node built-ins instead of a test framework and HTTP client.** `node:test` plus `node:assert/strict` replaces Jest/Mocha, and the global `fetch` replaces supertest/axios. The built-ins then serve two transports rather than one. In `test/routes.test.js` the app is bound in-process to an ephemeral port (`app.listen(0)` at line 8) and a single `/health` request is made over TCP. In `test/e2e/shipment-flow.test.js` the built-ins carry the whole harness: `node:net` reserves a free port, `child_process.spawn` starts `src/index.js` as its own process with `PORT` handed over, the readiness poll and each of the five requests are bounded by `AbortSignal.timeout` inside `AbortSignal.any`, and `SIGTERM` with a `SIGKILL` escalation ends the child. This keeps the dependency surface at exactly one package but ties the toolchain to a Node.js version new enough for a stable runner and for `AbortSignal.any`.
 
 **Security implications carried by these frameworks.**
 
@@ -1684,7 +1696,6 @@ The two subgraphs share no node: no library, module or identifier is common to b
 | Two error envelopes are produced for the same failure classes | FastAPI's `detail` field versus Express's `{ error: string }` | `app/main.py` lines 28, 37, 54, 56, 58, 72; `src/server.js` lines 13, 15, 26, 28, 30, 40, 46, 47; TC-03 |
 | Framework defaults set limits the code never states | `express.json()` applies body-parser's default 100 kb request-body limit; FastAPI's own body-validation failures return its standard 422 schema rather than a repository-defined body | `src/server.js` line 3; A-05 and A-08 in 2.4.7 |
 | No observability library is present | Neither framework is extended with logging, metrics or tracing middleware; the only runtime signal is `console.log` at `src/index.js` line 3 | MR-04 |
-
 
 ## 3.3 Open Source Dependencies
 
@@ -1730,16 +1741,15 @@ The practical consequence is that the five exact pins fix the direct surface but
 - No logging, metrics or tracing library is declared on either side, so nothing reaches a collector (MR-04).
 - The absence of a lockfile means a rebuild of the same commit can install a different transitive tree, so a supply-chain regression in Starlette, Pydantic or Express's own dependencies would arrive without any change to this repository.
 
-
 ## 3.4 Third-Party Services
 
-The system integrates with no third-party runtime service. Neither service holds an API key, endpoint URL, SDK, credentials file or outbound HTTP client; the only network traffic either service originates is the warehouse test's call to its own `/health` (`test/routes.test.js` line 11). The `Default Technology Stack` names AWS, Auth0 and LangChain; none of the three is present in any tracked file.
+The system integrates with no third-party runtime service. Neither service holds an API key, endpoint URL, SDK, credentials file or outbound HTTP client, and no service originates traffic to any other host: the only network traffic in the checkout belongs to the warehouse suite and is addressed to the warehouse service itself — one `/health` call against an in-process ephemeral listener (`test/routes.test.js` line 11) and, in the journey test, five loopback requests plus readiness polls against the process it spawns from `src/index.js` (`test/e2e/shipment-flow.test.js` lines 83–231). The `Default Technology Stack` names AWS, Auth0 and LangChain; none of the three is present in any tracked file.
 
 **Runtime integrations: the complete inventory.**
 
 | Candidate integration class | Finding | Evidence |
 | --- | --- | --- |
-| External APIs and webhooks | None. No outbound request exists in either service, and no client library is declared | Only `fetch` in the checkout is `test/routes.test.js` line 11, targeting `127.0.0.1:<ephemeral port>/health`; no `axios`, `requests`, `httpx` import in service code |
+| External APIs and webhooks | None. No outbound request exists in either service's product code, and no client library is declared | The only `fetch` calls are the warehouse suite's self-addressed ones: the `/health` probe at `test/routes.test.js` line 11 against `127.0.0.1:<ephemeral port>`, and the five journey requests plus readiness polls at `test/e2e/shipment-flow.test.js` against `127.0.0.1:<reserved port>`; no `axios`, `requests` or `httpx` import in service code |
 | Authentication / identity provider (Auth0, OIDC, SAML) | None. Identity is a local dictionary keyed by e-mail; the token is the formatted string `token-<uuid>` and no code path reads it | `app/main.py` lines 25–38; SI-01, SI-03; zero hits for `auth0`, `oauth`, `jwt`, `bearer` in tracked files |
 | Monitoring, logging and error reporting (APM, Sentry, Prometheus) | None. No logging framework, metrics client or tracer is declared; the only runtime output is one startup line | `console.log` at `src/index.js` line 3; MR-04 |
 | Cloud services (AWS or any other provider) | None. No cloud SDK, no service endpoint, no credential handling, no IaC that would provision one | Zero hits for `boto3`, `aws`, `terraform`, `*.tf` across all tracked files |
@@ -1752,7 +1762,7 @@ The system integrates with no third-party runtime service. Neither service holds
 
 | External dependency | Mechanism | Version pinned | Evidence |
 | --- | --- | --- | --- |
-| GitHub-hosted child repositories | Git submodules cloned from `https://github.com/lakshya-blitzy/child_one_repo_of_submodule_ABK_7598.git` and `.../child_two_repo_of_submodule_ABK_7598.git` | Yes — `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1` in the parent tree | `.gitmodules` lines 1–6; `git submodule status`; parent `README.md` line 9 |
+| GitHub-hosted child repositories | Git submodules cloned from `https://github.com/lakshya-blitzy/child_one_repo_of_submodule_ABK_7598.git` and `.../child_two_repo_of_submodule_ABK_7598.git` | Yes — `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9` in the parent tree | `.gitmodules` lines 1–6; `git submodule status`; parent `README.md` line 9 |
 
 `.gitmodules` sets only `path` and `url` for each stanza — no `branch`, `update`, `shallow` or `clone-depth` option — so the checkout command is `git submodule update --init` (or `git clone --recurse-submodules`) and the commit is whatever the parent tree records. A build therefore needs outbound HTTPS access to GitHub, and nothing else.
 
@@ -1779,7 +1789,6 @@ The system integrates with no third-party runtime service. Neither service holds
 | No transport security or shared edge service | No TLS termination, reverse proxy, API gateway or CORS policy is configured or referenced | TC-09 |
 | No external audit sink | Nothing records who changed state, so no third-party log store could be fed even if one existed | `console.log` at `src/index.js` line 3 only; SI-06 |
 | Supply chain depends on a public host | Both children come from a public GitHub organisation at pinned commits; anyone who can rewrite those commits in the remote would change what a re-clone yields, and the local `.git` metadata cannot detect that on its own | `.gitmodules` lines 1–6; parent `README.md` line 9 |
-
 
 ## 3.5 Databases &amp; Storage
 
@@ -1848,7 +1857,6 @@ flowchart LR
 | Record enumeration is trivial on the warehouse side | Sequential `SHP-` keys and a full unpaginated `GET /inventory` make the whole inventory readable by any caller | `src/server.js` lines 21, 32; SI-05 |
 | A memory dump or debugger exposes all customer and stock data | Nothing separates sensitive fields from operational ones inside a store | Same five collections |
 
-
 ## 3.6 Development &amp; Deployment
 
 Development and delivery are deliberately minimal: each service is run directly from source by its own package manager, with no build, container, pipeline or infrastructure definition anywhere in the checkout. Any component of the `Default Technology Stack` concerned with delivery — Docker, Terraform, GitHub Actions, AWS — is absent.
@@ -1861,7 +1869,7 @@ Development and delivery are deliberately minimal: each service is run directly 
 | uvicorn (CLI) | `0.34.0` | Runs the ASGI app: `uvicorn app.main:app --host 127.0.0.1 --port 8000` | `requirements.txt` line 2; `README.md` line 7 |
 | pytest (CLI) | `8.3.4` | Runs the Python suite: `pytest -q` | `requirements.txt` line 3; `README.md` line 10 |
 | npm | version not declared; no `engines` field, no `packageManager` field | Installs `express` and runs both scripts: `npm install`, `npm start`, `npm test` | `package.json` lines 1–8; `services/warehouse-catalogue-api/README.md` lines 6–10 |
-| Node.js | version not declared | Executes `.js` sources directly; supplies `node --test`, `node:assert/strict`, global `fetch` | `package.json` line 5; `test/routes.test.js` lines 1–2, 11 |
+| Node.js | version not declared | Executes `.js` sources directly; supplies `node --test`, `node:assert/strict`, global `fetch`, and the harness APIs the journey test uses — `node:child_process.spawn`, `node:net`, `AbortSignal.timeout` and `AbortSignal.any` | `package.json` line 5; `test/routes.test.js` lines 1–2, 11; `test/e2e/shipment-flow.test.js` lines 1–5 |
 | git + submodules | Git config only (`.gitmodules`, 6 lines) | Resolves both children at the commits the parent pins | `.gitmodules` lines 1–6; parent `README.md` line 9 |
 
 **Build system.** There is none in the conventional sense: neither language has a compile or bundle step, and no manifest declares a build target.
@@ -1884,14 +1892,14 @@ Development and delivery are deliberately minimal: each service is run directly 
 | `npm install` | Installs Express 4.21.2 and its unpinned transitive tree | `package.json` line 6; `README.md` line 6 |
 | `npm start` | Runs `node src/server.js`, which only assigns `module.exports = app` and never calls `listen`, so the process exits without serving traffic | `package.json` line 5; `src/server.js` line 53; TC-06, MR-06 |
 | `node src/index.js` (the working alternative, not documented) | Binds `process.env.PORT || 3000` and logs `warehouse API listening on <port>` | `src/index.js` lines 2–3 |
-| `npm test` | Runs `node --test`, which discovers `test/` and executes the single health test against a real ephemeral port | `package.json` line 5; `test/routes.test.js` lines 7–17 |
+| `npm test` | Runs `node --test`, which discovers both files under `test/` and executes them in separate processes: one binds the app to an in-process ephemeral port and probes `/health`, the other reserves a free port, spawns `src/index.js` on it and drives five routes before tearing the child down | `package.json` line 5; `test/routes.test.js` lines 7–17; `test/e2e/shipment-flow.test.js` lines 23–235 |
 
 **Delivery automation and infrastructure.**
 
 | Concern | Status | Evidence |
 | --- | --- | --- |
 | CI/CD pipeline | None. No workflow file exists, so no run is gated on either suite and no artefact is produced | No `*.yml`/`*.yaml` file anywhere in the checkout; no `.github/` directory |
-| Containerization | None. No `Dockerfile`, `.dockerignore`, `docker-compose.yml` or registry reference | Full tracked-file inventory: 13 files |
+| Containerization | None. No `Dockerfile`, `.dockerignore`, `docker-compose.yml` or registry reference | Full tracked-file inventory: 14 files |
 | Infrastructure as code | None. No Terraform, CloudFormation, Pulumi or Ansible file exists | Zero `*.tf`/`*.tfvars` files |
 | Cloud deployment target | None declared. No provider configuration, no region, no service name | No cloud SDK and no IaC file in the checkout |
 | Environment configuration | One variable: `process.env.PORT` on the Node side. No `.env`, `.env.example` or settings module exists | `src/index.js` line 2 |
@@ -1903,13 +1911,13 @@ Development and delivery are deliberately minimal: each service is run directly 
 | Prerequisite | Value | Basis |
 | --- | --- | --- |
 | Python interpreter | 3.9–3.12 | `uvicorn==0.34.0` requires ≥ 3.9; FastAPI 0.115.6, pytest 8.3.4 and httpx 0.28.1 require ≥ 3.8; FastAPI 0.115.6 classifiers end at 3.12 |
-| Node.js runtime | ≥ 20 for a stable `node:test` runner; ≥ 18 for a global `fetch` | `node:test` became stable in Node.js 20; global `fetch` is enabled by default from Node.js 18; nothing in `package.json` enforces either |
+| Node.js runtime | ≥ 20.3 for the delivered suites; ≥ 18 for a global `fetch` | `node:test` became stable in Node.js 20; global `fetch` is enabled by default from Node.js 18; `AbortSignal.any` arrived in 20.3 and the journey test depends on it; nothing in `package.json` enforces any of this |
 | Outbound network access | GitHub over HTTPS, plus the configured PyPI and npm registries | `.gitmodules` lines 1–6; the two manifests |
-| Inbound network access | One port per service; the Python service binds `127.0.0.1:8000` by documented command, the Node service binds `process.env.PORT || 3000` | `README.md` line 7; `src/index.js` line 2 |
+| Inbound network access | One port per service; the Python service binds `127.0.0.1:8000` by documented command, the Node service binds `process.env.PORT || 3000`. The Node suite additionally reserves loopback ports for its own tests | `README.md` line 7; `src/index.js` line 2; `test/e2e/shipment-flow.test.js` lines 27–35 |
 
 ```mermaid
 flowchart TB
-  CHECKOUT["Checkout at pinned commits<br/>04259f8 / f9f72d1"]
+  CHECKOUT["Checkout at pinned commits<br/>04259f8 / 5f61e29"]
   subgraph PyStack["Customer Orders API — Python"]
     PIPI["pip install -r requirements.txt"]
     UVI["uvicorn app.main:app<br/>127.0.0.1:8000"]
@@ -1919,7 +1927,7 @@ flowchart TB
     NPMI["npm install"]
     BROKEN["npm start = node src/server.js<br/>exports only, exits without listening"]
     LISTEN["node src/index.js<br/>binds PORT, default 3000"]
-    NODETESTRUN["npm test = node --test — 1 test"]
+    NODETESTRUN["npm test = node --test — 2 tests"]
   end
   PROBE["External probe<br/>GET /health"]
   CHECKOUT --> PIPI
@@ -1933,7 +1941,7 @@ flowchart TB
   LISTEN --> PROBE
 ```
 
-No node in the diagram represents a build, image, pipeline or provisioned resource, because the checkout defines none: the deployable artefact of each service is its source tree plus an installed dependency set.
+No node in the diagram represents a build, image, pipeline or provisioned resource, because the checkout defines none: the deployable artefact of each service is its source tree plus an installed dependency set. The Node test lane itself spawns the `node src/index.js` process, which is why the journey test exercises exactly the bind that `npm start` never reaches.
 
 **Security implications of the delivery posture.**
 
@@ -1945,8 +1953,7 @@ No node in the diagram represents a build, image, pipeline or provisioned resour
 | The Python service is loopback-bound by its documented command | Requests reach it only from the same host, which limits exposure but also blocks any deployment that expects a routable bind | `services/customer-orders-api/README.md` line 7 |
 | The Node service binds all interfaces by default | `app.listen(port)` passes no host argument, so it accepts connections on every interface with no authentication in front of it | `src/index.js` line 3; SI-01 |
 | A documented command is wrong, which is a standing operational trap | `npm start` must be replaced by `node src/index.js` before the warehouse service serves traffic at all | `package.json` line 5; `src/index.js` line 3; MR-06 |
-| No pipeline means no verification gate | The 5 automated tests are advisory; nothing prevents a change from landing with them failing | Child `README.md` files lines 9–13; MR-05 |
-
+| No pipeline means no verification gate | The 6 automated tests are advisory; nothing prevents a change from landing with them failing | Child `README.md` files lines 9–13; MR-05 |
 
 ## 3.7 References
 
@@ -1964,12 +1971,13 @@ Every claim in this section is traceable to the files below or to the cited upst
 - `services/customer-orders-api/app/main.py` — the entire service: FastAPI app construction at line 5, the three in-memory dictionaries at line 6, three Pydantic models at lines 8–19, seven handlers at lines 21–73, `model_dump()` at line 43, `round(...)` at line 65, and the unsigned token at line 38.
 - `services/customer-orders-api/app/__init__.py` — a 0-byte file that exists only so `app.main` is importable as a package path.
 - `services/customer-orders-api/tests/test_routes.py` — `TestClient` usage, the `setup_function` store reset, and the four tests that fix the Python suite's scope.
-- `services/warehouse-catalogue-api/` — the Node service's four children: `package.json`, `README.md`, `src/`, `test/`; confirms the absence of a lockfile, container file, config and linter setup.
+- `services/warehouse-catalogue-api/` — the Node service's four children: `package.json`, `README.md`, `src/`, `test/`; confirms the absence of a lockfile, container file, config and linter setup. `test/` holds two files, `routes.test.js` and `e2e/shipment-flow.test.js`.
 - `services/warehouse-catalogue-api/package.json` — identity, `private: true`, the two scripts (`start` → `node src/server.js`, `test` → `node --test`), the single exact `express` pin, and the empty `devDependencies`; no `type`, `engines` or `main` field.
-- `services/warehouse-catalogue-api/README.md` — the documented `npm install` / `npm start` / `npm test` sequence and the declared analysis gaps.
+- `services/warehouse-catalogue-api/README.md` — the documented `npm install` / `npm start` / `npm test` sequence and the declared analysis gaps, whose "Only the health route is currently tested" statement the e2e file has since outgrown.
 - `services/warehouse-catalogue-api/src/server.js` — the Express app, `express.json()`, the two `Map` stores, six handlers with guard clauses, the `SHP-${shipments.size + 1}` identifier, and `module.exports = app` at line 53.
-- `services/warehouse-catalogue-api/src/index.js` — the only `app.listen` call and the only `process.env` read in the checkout (`PORT`, default 3000).
+- `services/warehouse-catalogue-api/src/index.js` — the only product-code `app.listen` call and the only `process.env` read in the checkout (`PORT`, default 3000).
 - `services/warehouse-catalogue-api/test/routes.test.js` — `node:test` and `node:assert/strict` usage, the ephemeral-port listener, the global `fetch` call, and the single health test.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — the process-level harness: `node:net` reserving a free port and releasing it before hand-over (lines 27–34), `child_process.spawn` of `src/index.js` with `PORT` and piped stdio (lines 36–40), the readiness poll bounded by a 10 s deadline, a 100 ms interval and a 2 s per-attempt `AbortSignal.any` composition (lines 63–111), five requests each carrying `AbortSignal.timeout(5000)` (lines 140–231), and teardown by `SIGTERM` with a 5 s `SIGKILL` escalation (lines 115–132).
 
 **Upstream package metadata consulted.**
 
@@ -1981,6 +1989,7 @@ Every claim in this section is traceable to the files below or to the cited upst
 - [web] Starlette release notes — `TestClient` stopped passing `app=` as of Starlette 0.37.2, which is why the `httpx==0.28.1` pin is compatible with FastAPI 0.115.6's Starlette floor.
 - [web] Express 4.21.2 registry document and `package.json` — the declared `"engines": {"node": ">= 0.10.0"}` and the CommonJS form of the 4.x line.
 - [web] Node.js test runner documentation and the Node.js 20 release announcement — `node:test` was added in Node.js 18 and became stable in Node.js 20, which sets the effective runtime floor for the warehouse suite.
+- [web] Node.js `AbortSignal` documentation — `AbortSignal.any` was added in Node.js 20.3, so the journey test's composite readiness signal raises that floor to 20.3 for the warehouse suite.
 
 **Related sections of this specification.**
 
@@ -1988,12 +1997,11 @@ Every claim in this section is traceable to the files below or to the cited upst
 - 1.3 Scope (1.3.1–1.3.2) — the key technical requirements and the out-of-scope register that the absent-technology findings here corroborate.
 - 2.4 Implementation Considerations (2.4.2–2.4.7) — constraints TC-01, TC-02, TC-03, TC-05, TC-06, TC-07, TC-08, TC-09, TC-10; properties PR-02 to PR-05; scalability SC-01 to SC-05; security SI-01 to SI-06; maintenance MR-02 to MR-06; assumptions A-03, A-04, A-05 and A-08, all of which are cross-referenced above.
 
-
 # 4. Process Flowchart
 
 ## 4.1 System Workflows
 
-The checkout defines 13 synchronous HTTP operations — seven in `services/customer-orders-api/app/main.py` (lines 21–73) and six in `services/warehouse-catalogue-api/src/server.js` (lines 8–51) — and nothing else that executes: no scheduler, queue consumer, webhook receiver, outbound HTTP client, timer or background thread exists in any of the 13 tracked files. Every workflow in this section is therefore a client-initiated request/response exchange that begins at a network boundary and ends when a JSON body is written; no work continues after a response is sent. Each workflow carries the feature identifier F-001 to F-014 defined in section 2.2, so every flow here traces to the requirements and acceptance criteria recorded there, and the diagrams that render these flows are in 4.4.
+The checkout defines 13 synchronous HTTP operations — seven in `services/customer-orders-api/app/main.py` (lines 21–73) and six in `services/warehouse-catalogue-api/src/server.js` (lines 8–51) — and nothing else that executes: no scheduler, queue consumer, webhook receiver, outbound HTTP client, timer or background thread exists in any of the 14 tracked files. Every workflow in this section is therefore a client-initiated request/response exchange that begins at a network boundary and ends when a JSON body is written; no work continues after a response is sent. Each workflow carries the feature identifier F-001 to F-014 defined in section 2.2, so every flow here traces to the requirements and acceptance criteria recorded there, and the diagrams that render these flows are in 4.4.
 
 | Workflow | Feature | Route(s) | Service | Rejecting decisions | Terminal outcome |
 | --- | --- | --- | --- | --- | --- |
@@ -2056,7 +2064,7 @@ Step 5 is terminal. The checkout defines no cancel, reverse, return or re-dispat
 | Restart is a global abort | Both stores are module-level and process-scoped; a restart discards every in-flight journey's state and a second process sees none of it | `main.py` line 6; `server.js` lines 5–6 |
 | The journeys never join | No field relates a `product_id` (UUID) to a SKU (caller string), and no shipment references an order | No shared identifier in either record shape |
 
-Neither journey is proven end to end by the delivered suites. The Python suite asserts step 1's success, step 3's success and step 5's unknown-product exit only (`tests/test_routes.py` lines 14–26); the warehouse suite asserts none of steps 1 to 5, exercising only `GET /health` (`test/routes.test.js` lines 7–16). Both child READMEs record the omission as deliberate (line 13 of each).
+The two journeys are not equally proven. The warehouse journey's success path is now driven end to end by `test/e2e/shipment-flow.test.js`, which spawns the service on a reserved port and performs step 1, step 3, step 4 and step 5 in sequence before closing with the step-2 inventory read, asserting the remaining quantity of 6 (`test/e2e/shipment-flow.test.js` lines 140–231). Every rejection exit along that journey — DP-07 to DP-14 — stays unasserted, and the warehouse README still declares the journey missing (line 13). The purchase journey remains unproven: the Python suite asserts step 1's success, step 3's success and step 5's unknown-product exit only (`tests/test_routes.py` lines 14–26), and no delivered test performs steps 2, 4 or 6 at all.
 
 #### 4.1.1.2 System Interactions
 
@@ -2065,7 +2073,8 @@ Neither journey is proven end to end by the delivered suites. The Python suite a
 | Domain request | Any HTTP client | Customer Orders API | HTTP over ASGI served by uvicorn 0.34.0, loopback `127.0.0.1:8000` by documented command | `services/customer-orders-api/README.md` line 7 |
 | Domain request | Any HTTP client | Warehouse Catalogue API | HTTP over Node `http.Server`, every interface, `process.env.PORT` or 3000 | `src/index.js` lines 2–3 |
 | In-process test call | pytest suite | FastAPI app object | Direct ASGI invocation through `TestClient`; no socket is opened | `tests/test_routes.py` lines 1, 4 |
-| Socket test call | `node --test` | Warehouse app | Real TCP on an ephemeral port from `app.listen(0)`, called with the global `fetch` | `test/routes.test.js` lines 8–13 |
+| Socket test call, in-process listener | `node --test` | Warehouse app object | Real TCP on an ephemeral port from `app.listen(0)`, called with the global `fetch` | `test/routes.test.js` lines 8–13 |
+| Socket test call, spawned process | `node --test` | The `src/index.js` child the suite spawns | Real TCP on a parent-reserved loopback port, called with the global `fetch` after a bounded readiness poll | `test/e2e/shipment-flow.test.js` lines 27–40, 63–111 |
 | Service to service | — | — | None: neither manifest nor source contains an HTTP client | `requirements.txt`; `package.json` line 6 |
 | Operator to runtime | Shell | pip, npm | Dependency resolution and process start | Child READMEs lines 5–10 |
 
@@ -2203,7 +2212,7 @@ A single exception to the "no partial write" property exists one level lower: `c
 
 #### 4.1.2.1 Data Flow Between Systems
 
-No data flows between the two services. Neither manifest declares an HTTP client, neither source file imports one, and the only `fetch` in the checkout targets the warehouse service's own `/health` from its test file (`test/routes.test.js` line 11). Integration is therefore client-mediated by construction: an external system that wanted to sell a warehouse SKU as a catalogue product would have to read one service and write the other itself, and the checkout contains no adapter that does so.
+No data flows from one service to the other. Neither manifest declares an HTTP client, neither source file imports one, and the only `fetch` calls in the checkout are the warehouse suite's self-addressed ones — the `/health` probe against its in-process listener (`test/routes.test.js` line 11) and the five journey requests plus readiness polls against the child process it spawns (`test/e2e/shipment-flow.test.js` lines 83–231). Integration is therefore client-mediated by construction: an external system that wanted to sell a warehouse SKU as a catalogue product would have to read one service and write the other itself, and the checkout contains no adapter that does so.
 
 | Data domain | Owner | Storage key | Record shape | Exported over HTTP |
 | --- | --- | --- | --- | --- |
@@ -2260,9 +2269,9 @@ Two asymmetries matter to an integrating client. First, the failure envelope dif
 
 #### 4.1.2.3 Event Processing Flows
 
-None exist. The checkout contains no publish or subscribe call, no message broker client, no webhook route, no polling loop, no `setInterval` or `setTimeout`, and no event emitter beyond Express's internal one. Neither service announces a state change: a created order, a decremented stock level, a created shipment and a dispatched shipment all produce no outbound notification, so any party interested in those changes must poll `GET /products`, `GET /inventory` or `GET /shipments/:id`.
+None exist in product code. Neither source file contains a publish or subscribe call, a message broker client, a webhook route, a polling loop, a `setInterval` or `setTimeout`, or an event emitter beyond Express's internal one; the only timers anywhere in the checkout belong to the journey harness, which sleeps 100 ms between readiness attempts and schedules the 5 s `SIGKILL` escalation (`test/e2e/shipment-flow.test.js` lines 104, 119). Neither service announces a state change: a created order, a decremented stock level, a created shipment and a dispatched shipment all produce no outbound notification, so any party interested in those changes must poll `GET /products`, `GET /inventory` or `GET /shipments/:id`.
 
-The only asynchronous callback in the repository is the listen handler that prints a startup line (`src/index.js` line 3), and the only event-like artefact a client can observe is that line appearing on stdout. Status values such as `created` and `dispatched` are data fields read back through `GET /shipments/:id`; they are not events, because no transition is recorded with a timestamp, actor or sequence, and nothing is emitted when one occurs.
+The only asynchronous callback in product code is the listen handler that prints a startup line (`src/index.js` line 3), and the only event-like artefact a client can observe is that line appearing on stdout. Status values such as `created` and `dispatched` are data fields read back through `GET /shipments/:id`; they are not events, because no transition is recorded with a timestamp, actor or sequence, and nothing is emitted when one occurs.
 
 #### 4.1.2.4 Batch Processing Sequences
 
@@ -2271,10 +2280,9 @@ No batch or bulk processing exists in product code: no scheduler, cron entry, wo
 | Sequence | Steps | Isolation mechanism | Evidence |
 | --- | --- | --- | --- |
 | pytest run | Collect four test functions, then for each: `setup_function` clears `users`, `products` and `orders`; the test issues one in-process request; the test asserts on the response | Store clearing before every test, because the app and stores are module-level singletons | `tests/test_routes.py` lines 6–26 |
-| `node --test` run | Discover `test/*.test.js`; run the single test, which binds an ephemeral port with `app.listen(0)`, issues one `fetch` to `/health`, asserts the status and body, and closes the server in a `finally` block | A fresh process per run plus socket teardown in `finally` | `test/routes.test.js` lines 7–17 |
+| `node --test` run | Discover both files under `test/` and run them in separate processes. `routes.test.js` binds an ephemeral port with `app.listen(0)`, issues one `fetch` to `/health`, asserts the status and body, and closes the server in a `finally` block. `e2e/shipment-flow.test.js` reserves a free port, spawns `src/index.js` with `PORT`, polls `/health` until the child answers, drives five requests, asserts on each response and stops the child with `SIGTERM` plus a `SIGKILL` escalation | A fresh process per file, socket teardown in `finally`, and — for the journey — ownership of the spawned child process, so the stores it mutates never outlive the test | `test/routes.test.js` lines 7–17; `test/e2e/shipment-flow.test.js` lines 23–235 |
 
 Two further sequences are structural rather than scheduled. Startup is a fixed three-stage sequence per service: import the manifest's dependencies, construct the app object and its stores at import time (`main.py` lines 5–6; `server.js` lines 2–6), then bind a port (`index.js` line 3 for the warehouse; the documented uvicorn invocation for the order service). And restart is the only bulk state operation the system offers: it wipes the entire dataset, which is the practical equivalent of a truncate for both stores, with no export step beforehand.
-
 
 ## 4.2 Flowchart Requirements
 
@@ -2358,7 +2366,7 @@ Each diagram uses swim lanes for the components a request actually crosses, and 
 | --- | --- |
 | Order-service flows (F-002 to F-007, F-014) | `Any HTTP client` → `uvicorn + Starlette router` → `Pydantic model binding` → `handler in app/main.py` → `process memory: users, products, orders` |
 | Warehouse flows (F-008 to F-012) | `Any HTTP client` → `Node http.Server + Express router` → `express.json()` → `handler in src/server.js` → `process memory: inventory, shipments` |
-| Verification flow (F-013) | `Operator shell` → `pytest or node --test` → `app object` → `process memory` |
+| Verification flow (F-013) | `Operator shell` → `pytest or node --test` → `app object or spawned child process` → `process memory` |
 
 The store lane must be labelled with its lifetime, because the boundary that matters operationally is temporal rather than spatial: everything inside `process memory` disappears when the process exits and is invisible to a second process (`main.py` line 6; `server.js` lines 5–6).
 
@@ -2400,11 +2408,11 @@ Four rejections are unrecoverable by the client alone, and each is a direct cons
 
 #### 4.2.1.6 Timing and SLA Considerations
 
-No service-level objective, latency target, availability target, timeout, retry budget or rate limit is declared anywhere in the checkout — not in a README, a manifest, a comment or a configuration file. Each of those absences is a documented property of the fixture rather than an omission in this section, and a diagram may show a timing constraint only where the code enforces an ordering.
+No service-level objective, latency target, availability target, timeout, retry budget or rate limit is declared anywhere in the codebase — not in a README, a manifest, a comment or a configuration file. Each of those absences is a documented property of the fixture rather than an omission in this section, and a diagram may show a timing constraint only where code enforces an ordering.
 
 | Timing property | Value in this checkout | Basis |
 | --- | --- | --- |
-| Declared SLA, SLO or latency target | None | No such statement in any of the 13 tracked files |
+| Declared SLA, SLO or latency target | None | No such statement in any of the 14 tracked files |
 | Per-route complexity | O(1) for 11 of 13 operations; O(n) with no page bound for `GET /products` and `GET /inventory` | Single dictionary or `Map` lookup versus full-collection serialisation |
 | Concurrency, order service | One process by the documented command, which passes no `--workers` flag; plain `def` handlers are dispatched to a thread pool whose size the repository does not configure | `services/customer-orders-api/README.md` line 7; handler signatures in `main.py` |
 | Concurrency, warehouse service | One event-loop thread; every handler is synchronous and performs no I/O, so each request completes within a single turn | `src/index.js` line 3; handler bodies in `server.js` lines 8–51 |
@@ -2415,7 +2423,7 @@ No service-level objective, latency target, availability target, timeout, retry 
 | Recovery time objective | The time to restart the process, after which the service is available but empty | Import-time construction with no state restore |
 | Ordering constraints the code enforces | Body validation before guard evaluation; guard before write on all 13 routes; inventory decrement before shipment insertion (`server.js` lines 31, 34); stock decrement before order insertion (`main.py` lines 59, 61); existence check before status check on dispatch | Handler bodies |
 
-Two timing constraints are absent in a way that changes a flow's meaning. First, no record carries a timestamp: no `Date`, `now()` or clock call appears anywhere in product code, so elapsed-time ordering between two records cannot be reconstructed from the data. Second, no reservation expires: a shipment created and never dispatched holds its inventory indefinitely, so the flow has no time-based release path.
+Two timing constraints are absent in a way that changes a flow's meaning. First, no record carries a timestamp: no `Date`, `now()` or clock call appears anywhere in product code, so elapsed-time ordering between two records cannot be reconstructed from the data. Second, no reservation expires: a shipment created and never dispatched holds its inventory indefinitely, so the flow has no time-based release path. The only time bounds anywhere in the repository are the test harness's own — a 10 s readiness deadline, a 2 s per-attempt and 5 s per-request ceiling, a 5 s teardown escalation and a 60 s backstop in `test/e2e/shipment-flow.test.js` — and they constrain verification, not the service.
 
 ### 4.2.2 Validation Rules
 
@@ -2494,7 +2502,6 @@ No regulatory control is implemented. The statements below record what the code 
 | Data-in-transit protection | None | Both services speak plain HTTP; no TLS, proxy or certificate asset exists in the checkout |
 | Transport-level access control | None for the warehouse | `app.listen(port)` binds every interface with no authentication in front of it (`src/index.js` line 3); the order service is loopback-bound only because its documented command says so (`services/customer-orders-api/README.md` line 7) |
 | Input sanitisation for stored free text | Partial | Values are stored raw and rendered through JSON encoding, which is what keeps the JSON responses well formed; no validation or encoding of `name`, `destination` or `carrier` is performed |
-
 
 ## 4.3 Technical Implementation
 
@@ -2611,7 +2618,7 @@ No retry mechanism exists in either service. There is no retry loop, no exponent
 | Duplicate suppression | Only where a natural key exists: e-mail (DP-01) and SKU (DP-08) | `POST /products`, `POST /orders` and `POST /shipments` have no natural key, so a retried request creates a second record or reserves stock twice |
 | Retry-safe operations | 5 of 13 — `GET /health` twice, `GET /products`, `GET /inventory`, `GET /orders/{id}` and `GET /shipments/:id` are all pure reads; `POST /login` is also read-only in effect | These may be repeated freely |
 | Unsafe operations | 6 — `POST /users`, `/products`, `/orders`, `/inventory`, `/shipments` and `/shipments/:id/dispatch` | Each must be treated as non-repeatable by the caller |
-| Automatic retry inside the test suites | None | The warehouse test binds an ephemeral port and closes it in a `finally` block rather than retrying (`test/routes.test.js` lines 8–16) |
+| Automatic retry inside the test suites | None. The health test binds an ephemeral port and closes it in a `finally` block rather than retrying (`test/routes.test.js` lines 8–16). The journey test re-issues nothing either: it repeats `GET /health` only as a start-up gate while the spawned child binds its port, bounded by a 10 s deadline and a 100 ms interval, and fails with the child's captured output if the deadline expires (`test/e2e/shipment-flow.test.js` lines 63–111) | Neither suite can mask a transient server failure, and neither retries a journey request whose response was lost |
 
 The practical rule a flow must encode is therefore: retry only a rejection the client can fix, and never retry a create whose response was lost without first probing for its effect — via `GET /products` or `GET /inventory`, which is the only evidence the services offer.
 
@@ -2657,8 +2664,7 @@ No automated recovery exists. The available procedures are manual and destructiv
 
 The identifier restart in row six is the most damaging recovery property, because it converts a restart into a silent data-corruption event for any client that stored a shipment identifier: the identifier remains valid and now resolves to a different shipment. Any recovery procedure for the warehouse service must therefore invalidate all previously issued `SHP-` identifiers on the client side.
 
-At the test level only, recovery is cheap and deterministic: `setup_function` clears `users`, `products` and `orders` before each Python test (`tests/test_routes.py` lines 6–9), and the single Node test needs no reset because `node --test` starts a fresh process (`test/routes.test.js` lines 7–17). That is the only automated state-recovery mechanism in the repository, and it exists to serve verification rather than production recovery.
-
+At the test level only, recovery is cheap and deterministic, and the two suites implement it differently. The Python suite calls `setup_function` to clear `users`, `products` and `orders` before each test (`tests/test_routes.py` lines 6–9). The Node journey test does write both Maps — three of its five requests change state — and it recovers by owning a fresh child process: it spawns `src/index.js` on a reserved port, drives the journey against it and tears it down with `SIGTERM` and a `SIGKILL` escalation, so process restart is at once the isolation mechanism and the only state-reset mechanism the Node side exercises (`test/e2e/shipment-flow.test.js` lines 23–137, 232–234). That, together with the `finally` teardown of the in-process health test (`test/routes.test.js` lines 14–16), is the only automated state-recovery mechanism in the repository, and it exists to serve verification rather than production recovery.
 
 ## 4.4 Required Diagrams
 
@@ -3110,7 +3116,7 @@ sequenceDiagram
     HD-->>CL: 200 the stored order
 ```
 
-Two timing facts the figure makes visible: each exchange completes before the next begins, because no request depends on an in-flight one, and the only identifiers that survive between exchanges are the ones returned in a body — the product UUID at step 3 and the order UUID at step 5. A failure at any step after the first leaves earlier records in place, since no exchange compensates for another.
+Two timing facts the figure makes visible: each exchange completes before the next begins, because no request depends on an in-flight one, and the only identifiers that survive between exchanges are the ones returned in a body — the product UUID at step 3 and the order UUID at step 5. A failure at any step after the first leaves earlier records in place, since no exchange compensates for another. No delivered test replays this sequence: the Python suite performs steps 1, 3 and a failing variant of step 5 only.
 
 #### 4.4.4.2 Warehouse Journey End to End
 
@@ -3151,11 +3157,11 @@ sequenceDiagram
     HD-->>CL: 200 shipment with status dispatched
 ```
 
-The two writes inside step 3 are shown as consecutive store calls with no boundary around them, which is exactly how the handler behaves: the decrement at `server.js` line 31 commits to the `Map` before the shipment is inserted at line 34, so the store holds a reservation before it holds a reason for it. Step 5 is the only exchange in either journey that rewrites an existing record, and after it the shipment can never change again.
+The two writes inside step 3 are shown as consecutive store calls with no boundary around them, which is exactly how the handler behaves: the decrement at `server.js` line 31 commits to the `Map` before the shipment is inserted at line 34, so the store holds a reservation before it holds a reason for it. Step 5 is the only exchange in either journey that rewrites an existing record, and after it the shipment can never change again. Unlike Figure 4-12, this sequence is replayed in production order by `test/e2e/shipment-flow.test.js`, which issues the intake, the reservation, the dispatch, the shipment read-back and a closing inventory read against a spawned instance of the service and asserts the remaining quantity of 6.
 
 #### 4.4.4.3 Verification Harness Interaction
 
-Figure 4-14 shows the two verification sequences of F-013 side by side, because their interaction models differ in a way that matters to anyone running the tests: the Python suite never opens a socket, while the Node suite binds a real port and must tear it down.
+Figure 4-14 shows the three verification lanes of F-013 side by side, because their interaction models differ in ways that matter to anyone running the tests: the Python suite never opens a socket, the Node health probe binds an ephemeral port in-process and closes it, and the Node journey test hands a port it reserved itself to a spawned service and must stop that process as well as its socket.
 
 ```mermaid
 sequenceDiagram
@@ -3166,7 +3172,10 @@ sequenceDiagram
     participant AP as FastAPI app object
     participant ND as node test runner
     participant EX as Express app object
-    participant SK as Ephemeral port
+    participant SK as Ephemeral port (in-process)
+    participant JT as Journey test process
+    participant CH as Spawned src/index.js child
+    participant RP as Reserved loopback port
     OP->>PY: pytest -q in services/customer-orders-api
     PY->>PY: collect four test functions
     PY->>AP: setup_function clears users, products and orders
@@ -3176,17 +3185,26 @@ sequenceDiagram
     TC-->>PY: response object
     PY-->>OP: four tests passed
     OP->>ND: npm test in services/warehouse-catalogue-api
-    ND->>ND: discover test files, start a fresh process
-    ND->>EX: require src/server
+    ND->>ND: discover both files, one fresh process each
+    ND->>EX: require src/server from routes.test.js
     ND->>SK: app.listen on port 0
     SK-->>ND: assigned port number
     ND->>SK: fetch GET /health
     SK-->>ND: 200 with status ok
     ND->>SK: server.close in a finally block
-    ND-->>OP: one test passed
+    ND->>JT: run shipment-flow.test.js in its own process
+    JT->>JT: net probe reserves a free port, then closes the probe
+    JT->>CH: spawn src/index.js with PORT set to that port
+    CH->>RP: bind the reserved port
+    JT->>RP: poll GET /health every 100 ms within a 10 s budget
+    RP-->>JT: 200 with status ok
+    JT->>RP: POST /inventory, POST /shipments, POST dispatch, GET shipment, GET inventory
+    RP-->>JT: 201, 201, 200, 200, 200 carrying the remaining quantity 6
+    JT->>CH: SIGTERM, then SIGKILL after 5 s if still running
+    ND-->>OP: two tests passed
 ```
 
-The Python lane depends on `setup_function` for isolation because the app, its models and its three dictionaries are module-level singletons created at import; without the reset, a test would inherit the previous test's users and products. The Node lane needs no reset because `node --test` starts a fresh process per run and the single test never writes to a store, which is also why the warehouse suite cannot detect any of the state defects documented in 4.3.
+The Python lane depends on `setup_function` for isolation because the app, its models and its three dictionaries are module-level singletons created at import; without the reset, a test would inherit the previous test's users and products. The Node side now has two lanes with different isolation models. The health probe requires the app object in-process, opens no store of its own and closes its listener in a `finally` block, so it needs no reset. The journey lane does write both Maps — intake, reservation and dispatch — and isolates itself by owning a fresh child process: every request it issues is served by a service whose stores die with that child, so process restart is simultaneously the isolation mechanism and the only state-reset the Node suite exercises. Because neither Node lane can inspect the service's internals, the suite still cannot detect any of the state defects documented in 4.3.
 
 ### 4.4.5 State Transition Diagrams
 
@@ -3241,7 +3259,6 @@ flowchart TB
 
 Three properties of these lifecycles determine what a flow may assume. Quantities are monotonic, so a client that needs more stock must open a new product or a new SKU under a different key rather than adjust an existing one. No record carries a timestamp, so neither the age of a reservation nor the order of two writes can be reconstructed from the data. And every lifecycle terminates only at process exit, so there is no archival, expiry or cleanup edge anywhere in the model.
 
-
 ## 4.5 References
 
 - `README.md` — the parent scan contract: metadata-only repository, the two-submodule inventory, and the expectation that each child is analysed at the commit the parent pins.
@@ -3252,32 +3269,32 @@ Three properties of these lifecycles determine what a flow may assume. Quantitie
 - `services/customer-orders-api/app/__init__.py` — the empty package marker that makes `app.main` importable.
 - `services/customer-orders-api/app/main.py` — the entire order service in 73 lines: the app object and three module-level dictionaries at lines 5–6, the three request models at lines 8–19, and the seven routes with every guard at lines 21–73. The single source for DP-01 to DP-06, all nine order-service write sites and the computed order total.
 - `services/customer-orders-api/tests/test_routes.py` — the four tests and the store-clearing `setup_function` that establish the Python verification sequence in 4.4.4.3 and the coverage claim in 4.1.1.1.
-- `services/warehouse-catalogue-api/README.md` — the documented `npm install`, `npm start` and `npm test` commands and the `## Deliberate analysis gaps` section naming the untested warehouse journeys.
+- `services/warehouse-catalogue-api/README.md` — the documented `npm install`, `npm start` and `npm test` commands and the `## Deliberate analysis gaps` section naming the untested warehouse journeys; its end-to-end-journey item is now stale, because that journey is exercised by `test/e2e/shipment-flow.test.js`.
 - `services/warehouse-catalogue-api/package.json` — the single runtime dependency (`express` 4.21.2), the `start` script that runs `src/server.js`, the `test` script that runs `node --test`, and the absence of an `engines` field that leaves the timeout and concurrency defaults unconfigured.
-- `services/warehouse-catalogue-api/src/index.js` — the only port bind and the only application log statement, establishing the `PORT`-or-3000 binding and the startup sequence in 4.1.2.4.
+- `services/warehouse-catalogue-api/src/index.js` — the only product-code port bind and the only application log statement, establishing the `PORT`-or-3000 binding and the startup sequence in 4.1.2.4; also the file the journey test spawns.
 - `services/warehouse-catalogue-api/src/server.js` — the entire warehouse service in 53 lines: one Express app and two `Map`s at lines 2–6, the six routes and every guard at lines 8–51, the sequential `SHP-` identifier at line 32, and the status and carrier writes at lines 48–49. The single source for DP-07 to DP-15.
-- `services/warehouse-catalogue-api/test/routes.test.js` — the single health test that binds an ephemeral port, asserts over real TCP and closes in a `finally` block; established the Node verification sequence in 4.4.4.3.
+- `services/warehouse-catalogue-api/test/routes.test.js` — the single health test that binds an ephemeral port, asserts over real TCP and closes in a `finally` block; established the in-process Node verification lane in 4.4.4.3.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — the 235-line process-level journey that established the spawned-process lane in 4.4.4.3: the `net` probe reserving a free port (lines 27–34), the `spawn` of `src/index.js` with `PORT` (lines 36–40), the bounded `/health` readiness poll (lines 63–111), the five requests with per-request timeouts (lines 140–231), and the `SIGTERM`-to-`SIGKILL` teardown (lines 115–132). It is also the source of the production-order replay described in 4.4.4.2.
 
 No web source informed this section. Behaviour described as observed — the framework response matrix in 4.1.1.2, the guard-order confirmations in 4.1.1.3, the coercion and empty-string results in 4.2.2.2, and the 500 bodies in 4.1.1.4 — was produced by executing both applications, as committed, against their pinned dependency versions (`fastapi` 0.115.6 with Pydantic v2, and `express` 4.21.2), including a scratch application per stack to provoke the unhandled-exception path that no committed handler can reach through valid input.
 
 Cross-referenced specification sections: 1.2 for the system overview and design limitations, 2.2 for the F-001 to F-014 feature and requirement identifiers used throughout, and 3.6 for the development and deployment facts behind the timing and runtime-prerequisite statements in 4.2.1.6.
 
-
 # 5. System Architecture
 
 ## 5.1 High-Level Architecture
 
-The checkout holds two deployable HTTP services that share no code, no data and no runtime edge, aggregated by a third, non-executing parent repository. Every architectural statement in this section rests on the 13 tracked files of that checkout — 3 in the parent, 5 in `services/customer-orders-api`, 5 in `services/warehouse-catalogue-api` — and the two commit pins the parent records: `04259f8` for the customer service and `f9f72d1` for the warehouse service (`git ls-tree HEAD services/`, mode `160000`).
+The checkout holds two deployable HTTP services that share no code, no data and no runtime edge, aggregated by a third, non-executing parent repository. Every architectural statement in this section rests on the 14 tracked files of that checkout — 3 in the parent, 5 in `services/customer-orders-api`, 6 in `services/warehouse-catalogue-api` — and the two commit pins the parent records: `04259f8` for the customer service and `5f61e29` for the warehouse service (`git ls-tree HEAD services/`, mode `160000`).
 
 ### 5.1.1 System Overview
 
 **Architecture style.** Each service is a single-module, synchronous request/response HTTP application constructed at import time over process memory. Three style statements describe it precisely:
 
 - **Per service, a transaction script.** Every route handler is one procedure that parses its input, evaluates guard clauses, applies a single state change to a module-level collection, and returns JSON. No domain model, service layer, repository abstraction, unit of work or dependency-injection container sits between handler and store: all seven Python handlers and all six Node handlers are defined directly on the app object (`services/customer-orders-api/app/main.py` lines 21–73; `services/warehouse-catalogue-api/src/server.js` lines 8–51).
-- **At system level, two independent single-process services with no integration fabric.** There is no message broker, no outbound HTTP client, no shared package, no shared configuration and no shared identifier space. The two import graphs are closed: `main.py` imports only `fastapi`, `pydantic` and `uuid` (lines 1–3), and `server.js` requires only `express` (line 1).
+- **At system level, two independent single-process services with no integration fabric.** There is no message broker, no outbound HTTP client, no shared package, no shared configuration and no shared identifier space. The two import graphs are closed: `main.py` imports only `fastapi`, `pydantic` and `uuid` (lines 1–3), and `server.js` requires only `express` (line 1). The two test files require Node built-ins and the app, never each other's stack.
 - **For the parent, a gitlink aggregate.** `.gitmodules` (lines 1–6) supplies mount paths and clone URLs only; the exact child commits live in the parent tree as `160000` gitlink entries, which is why `README.md` line 9 makes "analysing each child repository at the exact commit pinned by the parent" part of the expected behaviour.
 
-**Rationale, as far as the repository records it.** No ADR file, design note or source comment records a considered alternative. What the tracked text does record is that the arrangement is deliberate and minimal: the parent README states the repository "is intentionally metadata-only" (line 1), and both child READMEs close with a `## Deliberate analysis gaps` heading (line 12 of each) that names the journeys left unproven. The architecture is therefore a minimum-surface fixture: its properties follow from omitting every optional tier — persistence, messaging, identity, caching, observability — rather than from an explicit selection among them. Any downstream reader should treat the omissions as the design, not as unfinished work in flight.
+**Rationale, as far as the repository records it.** No ADR file, design note or source comment records a considered alternative. What the tracked text does record is that the arrangement is deliberate and minimal: the parent README states the repository "is intentionally metadata-only" (line 1), and both child READMEs close with a `## Deliberate analysis gaps` heading (line 12 of each) that names the journeys left unproven — although the warehouse list is now stale, since its end-to-end journey item is exercised by `test/e2e/shipment-flow.test.js`. The architecture is therefore a minimum-surface fixture: its properties follow from omitting every optional tier — persistence, messaging, identity, caching, observability — rather than from an explicit selection among them. Any downstream reader should treat the omissions as the design, not as unfinished work in flight.
 
 **Key architectural principles and patterns.**
 
@@ -3302,6 +3319,7 @@ The checkout holds two deployable HTTP services that share no code, no data and 
 | Publish/subscribe or eventing | Absent | No broker client, no emitter, no webhook route |
 | Circuit breaker, retry, bulkhead | Absent | No such construct and no outbound call to protect |
 | Saga or compensating transaction | Absent | No reversal route exists; dispatch is terminal (`server.js` lines 44–51) |
+| Process-level test harness | Present, in the warehouse package only | `test/e2e/shipment-flow.test.js` spawns `src/index.js`, polls readiness and owns teardown |
 
 **System boundaries and major interfaces.**
 
@@ -3310,10 +3328,11 @@ The checkout holds two deployable HTTP services that share no code, no data and 
 | Parent aggregate | Two gitlink pins and a scan contract | GitHub-hosted child repositories | `git clone --recurse-submodules`, `git submodule update --init` (`.gitmodules` lines 1–6) |
 | Customer Orders process | One FastAPI app, three request models, three dictionaries | Every other process | HTTP over ASGI; documented bind `127.0.0.1:8000` (child `README.md` line 7) |
 | Warehouse process | One Express app, two `Map`s, two entry files | Every other process | HTTP over Node `http.Server`; every interface; `PORT` or `3000` (`src/index.js` line 2) |
+| Warehouse test child process | The same app, spawned by the suite on a reserved loopback port | The test process that spawned it | `child_process.spawn` with `PORT` in the environment (`test/e2e/shipment-flow.test.js` lines 27–40) |
 | Persistence | Nothing — no store boundary of any kind exists | — | No data-client dependency in either manifest |
 | Observability | One startup line on stdout | Log aggregator, metrics backend, tracer | `console.log` (`src/index.js` line 3) and uvicorn's own output |
 
-The major interfaces that cross those boundaries are: 13 HTTP operations (7 in the customer service, 6 in the warehouse service); two byte-identical liveness probes returning `{"status": "ok"}`; three FastAPI-generated documentation endpoints (`/docs`, `/redoc`, `/openapi.json`, mounted by default because `FastAPI(title=...)` leaves `docs_url`, `redoc_url` and `openapi_url` unset at `main.py` line 5); two test entry points (`pytest -q`, `node --test`); two dependency manifests consumed by pip and npm at install time; and the git submodule interface itself.
+The major interfaces that cross those boundaries are: 13 HTTP operations (7 in the customer service, 6 in the warehouse service); two byte-identical liveness probes returning `{"status": "ok"}`; three FastAPI-generated documentation endpoints (`/docs`, `/redoc`, `/openapi.json`, mounted by default because `FastAPI(title=...)` leaves `docs_url`, `redoc_url` and `openapi_url` unset at `main.py` line 5); two test entry points (`pytest -q`, `node --test`, the latter running two files); two dependency manifests consumed by pip and npm at install time; and the git submodule interface itself.
 
 ```mermaid
 flowchart TB
@@ -3323,7 +3342,7 @@ flowchart TB
     OPERATOR["Operator shell<br/>pip, npm, git, uvicorn"]
     GITHUB["GitHub child repositories"]
   end
-  subgraph ParentRepo["Parent repository 395c1ce — metadata only"]
+  subgraph ParentRepo["Parent repository aa4d03b — metadata only"]
     GITMODULES[".gitmodules — two gitlink pins"]
     PARENTREADME["README.md — scan contract"]
   end
@@ -3331,7 +3350,7 @@ flowchart TB
     ORDERSAPP["app/main.py<br/>7 handlers, 3 request models"]
     ORDERSMEM[("users / products / orders")]
   end
-  subgraph WhSvc["warehouse-catalogue-api f9f72d1 — one process"]
+  subgraph WhSvc["warehouse-catalogue-api 5f61e29 — one process"]
     WHBOOT["src/index.js — binds PORT or 3000"]
     WHAPP["src/server.js<br/>6 handlers, 2 Maps"]
     WHMEM[("inventory / shipments")]
@@ -3362,7 +3381,7 @@ Ten components carry the system. Because each row needs more than four facts, th
 | C7 Warehouse process bootstrap | `src/index.js` | Resolve `PORT` and bind the listener for the exported app |
 | C8 Warehouse in-process store | `src/server.js` lines 5–6 | Hold and mutate `inventory` and `shipments` for the process lifetime |
 | C9 Customer Orders route suite | `services/customer-orders-api/tests/test_routes.py` | Assert 4 route contracts through an in-process ASGI client |
-| C10 Warehouse route suite | `services/warehouse-catalogue-api/test/routes.test.js` | Assert 1 route contract over a real ephemeral socket |
+| C10 Warehouse route suites | `services/warehouse-catalogue-api/test/` (`routes.test.js`, `e2e/shipment-flow.test.js`) | Assert the health contract on an in-process ephemeral listener and the shipment journey against a spawned service process |
 
 | Component | Key dependencies | Integration points |
 | --- | --- | --- |
@@ -3371,24 +3390,24 @@ Ten components carry the system. Because each row needs more than four facts, th
 | C3 | Pydantic v2 via FastAPI | Invoked on the four `POST` routes; produces 422 responses before any handler runs |
 | C4 | Python built-in `dict` | Mutated by C2 handlers; cleared by C9's `setup_function` |
 | C5 | `uvicorn==0.34.0` | Imports `app.main:app`; fronts C2 on the documented `127.0.0.1:8000` |
-| C6 | `express==4.21.2` (body-parser 1.20.3 etc. via npm) | HTTP to Node's `http.Server` via C7 or the suite; exports `app` at line 53; reads and writes C8 |
-| C7 | Node core; `process.env.PORT` | Requires `./server`; the only `listen(` call site in the package |
-| C8 | JavaScript built-in `Map` | Mutated by five of six C6 handlers; no reset hook exists |
+| C6 | `express==4.21.2` (body-parser 1.20.3 etc. via npm) | HTTP to Node's `http.Server` via C7 or the suites; exports `app` at line 53; reads and writes C8 |
+| C7 | Node core; `process.env.PORT` | Requires `./server`; the only product-code `listen(` call site in the package, and the file C10's journey spawns |
+| C8 | JavaScript built-in `Map` | Mutated by five of six C6 handlers; no reset hook exists, so the journey test isolates by owning a fresh process |
 | C9 | `pytest==8.3.4`, `httpx==0.28.1`, `fastapi.testclient` | Imports `app`, `products`, `orders`, `users` from C2/C4; opens no socket |
-| C10 | `node:test`, `node:assert/strict`, global `fetch` | Requires `../src/server`; binds port `0` and calls `/health` over TCP |
+| C10 | `node:test`, `node:assert/strict`, global `fetch`, `node:net`, `node:child_process.spawn`, `AbortSignal.timeout` with `AbortSignal.any`, `node:path` | Requires `../src/server` and binds port `0` for the health probe; for the journey, reserves a free port, spawns `src/index.js` with `PORT`, polls `/health`, issues five requests over loopback and stops the child |
 
 | Component | Critical considerations |
 | --- | --- |
-| C1 | Child commits are pinned by gitlink, not by `.gitmodules`; neither child has a tag and each history holds a single commit, so the pin is the only version identity |
+| C1 | Child commits are pinned by gitlink, not by `.gitmodules`; neither child has a tag. The customer child holds a single commit and the warehouse child now holds four, so the pin remains the only version identity |
 | C2 | App and stores are module-level singletons; passwords are stored verbatim (line 30); the stock decrement at line 59 and order insert at line 61 are separate statements; no route reads a credential |
 | C3 | Type coercion only: no validators, `EmailStr` imported but unused (line 2), so negative `price`/`stock` are accepted and malformed addresses are stored |
 | C4 | No durability, no lock, no secondary index; keyed reads are O(1), `GET /products` is an O(n) serialisation of live objects (lines 46–48) |
 | C5 | Default single worker (`--workers` 1, `WEB_CONCURRENCY` unset), keep-alive 5 s, no concurrency limit configured; loopback binding is the only network restriction |
 | C6 | No `try`/`catch` anywhere; list route is unpaginated (line 21); shipment ids derive from `shipments.size` (line 32); decrement at line 31 precedes the insert at line 34 |
-| C7 | The only file that calls `listen`; `package.json` line 5 points `start` at `src/server.js`, so the documented start command builds the app and exits without serving |
+| C7 | The only product-code file that calls `listen`; `package.json` line 5 points `start` at `src/server.js`, so the documented start command builds the app and exits without serving — while the journey test reaches the bind through `node src/index.js` |
 | C8 | No durability and no reset hook; `SHP-<n>` keys repeat after restart and collide across processes, silently overwriting a stored shipment |
 | C9 | 4 tests, 3 of them happy path; state isolation depends entirely on `setup_function` clearing the three module-level stores (lines 6–9) |
-| C10 | 1 test, health only; it leaves no store reset because it writes nothing, and the file's own comment overstates coverage relative to its single test |
+| C10 | 2 tests across 2 files. The health probe writes nothing, so it needs no reset. The journey does write both Maps, and isolates by spawning a child process it tears down, so its state never outlives the test. The `routes.test.js` comment still overstates its own file, while the warehouse README understates the package |
 
 ### 5.1.3 Data Flow Description
 
@@ -3414,7 +3433,7 @@ Ten components carry the system. Because each row needs more than four facts, th
 
 **Key data stores and caches.** The five collections are the only stores and the only read source. There is no cache tier, no session store, no queue buffer, no search index and no file on disk: no `open()`, `readFile`, `writeFile`, `json.dump` or `fs` call exists in the checkout. Reads generally return live references rather than copies — `GET /shipments/:id` returns the stored object (`server.js` line 41) and `GET /orders/{order_id}` returns the stored `dict` (`main.py` line 73) — so any later mutation of that object changes what a subsequent read observes. `GET /inventory` and `GET /products` materialise a fresh array on every call by spreading the collection (`server.js` line 21) or re-merging each entry with its key (`main.py` line 48), with no filter, page or cursor parameter anywhere.
 
-**Cross-service flow.** None exists. No record crosses the two processes, and the identifier spaces do not meet: products are keyed by generated UUIDs, inventory by caller-supplied SKUs, and a shipment stores a SKU with no product or order reference. Section 4.1.2.1 records the same absence from the workflow perspective.
+**Cross-service flow.** None exists. No record crosses the two processes, and the identifier spaces do not meet: products are keyed by generated UUIDs, inventory by caller-supplied SKUs, and a shipment stores a SKU with no product or order reference. The only interaction a test establishes between two processes is the warehouse suite's own: it spawns the warehouse service and talks to it over loopback, and no file in the checkout ever addresses the other stack. Section 4.1.2.1 records the same absence from the workflow perspective.
 
 ```mermaid
 flowchart LR
@@ -3461,13 +3480,12 @@ Two tables again split the required facts so that neither exceeds four columns. 
 | System name | Data exchange pattern | SLA requirements recorded in the repository |
 | --- | --- | --- |
 | HTTP client, customer service | Request/response only; no callback, webhook, batch endpoint or event stream; no idempotency key accepted | None defined. `GET /health` returning 200 `{"status": "ok"}` is the only liveness affordance; there is no readiness probe, timeout, retry or rate-limit contract |
-| HTTP client, warehouse service | Request/response only; same absences, plus a 404 (not 405) answer for a wrong method | None defined. `GET /health` is the only liveness affordance (`server.js` line 8) |
+| HTTP client, warehouse service | Request/response only; same absences, plus a 404 (not 405) answer for a wrong method | None defined. `GET /health` is the only liveness affordance (`server.js` line 8), and the journey test uses it as its readiness gate |
 | Documentation consumer | Pull of generated HTML and schema; no authentication; schema lists six paths carrying the seven operations | None defined |
 | PyPI / npm registry | Pull at install time; direct versions fixed, transitive versions resolved at install | None defined; no lockfile means the Node tree is not byte-reproducible |
-| GitHub child repositories | Read-only clone at the pinned commits `04259f8` and `f9f72d1` | None defined; no tag or release exists in either child |
+| GitHub child repositories | Read-only clone at the pinned commits `04259f8` and `5f61e29` | None defined; no tag or release exists in either child |
 
-**Integrations that do not exist.** No database, cache, message broker, identity provider, object store, CDN, SMTP relay, payment gateway or third-party SaaS client appears in either manifest or any source file, and no tracked file performs an outbound call — the only `fetch` in the checkout targets the warehouse service's own `/health` from its test (`test/routes.test.js` line 11). Both services are therefore leaf processes: they expose HTTP and consume nothing. The only environment variable read anywhere is `PORT` (`src/index.js` line 2); the customer service's bind address exists solely in its documented `uvicorn` invocation. No CORS middleware is mounted in either service, so browser-originated cross-origin calls are not enabled by the code as delivered.
-
+**Integrations that do not exist.** No database, cache, message broker, identity provider, object store, CDN, SMTP relay, payment gateway or third-party SaaS client appears in either manifest or any source file, and no file addresses another service or host: the only `fetch` calls in the checkout are the warehouse suite's self-addressed ones — the `/health` probe against its in-process listener (`test/routes.test.js` line 11) and the five journey requests plus readiness polls against the child it spawns (`test/e2e/shipment-flow.test.js` lines 83–231). Both services are therefore leaf processes: they expose HTTP and consume nothing. The only environment variable read anywhere is `PORT` (`src/index.js` line 2), which the journey test sets for its child; the customer service's bind address exists solely in its documented `uvicorn` invocation. No CORS middleware is mounted in either service, so browser-originated cross-origin calls are not enabled by the code as delivered.
 
 ## 5.2 Component Details
 
@@ -3479,8 +3497,8 @@ Ten components make up the system. Each is described against the same five aspec
 | --- | --- |
 | Purpose and responsibilities | Declare, mount and pin the two child services, and state the analysis contract for the checkout. Executes nothing: it has no runtime, no build step and no test suite. |
 | Technologies | Git configuration in `.gitmodules` (INI-style, 6 lines); Markdown in `README.md` (9 lines); `.gitignore` listing only `.DS_Store`. No manifest, lockfile, pipeline definition or container asset exists at the root. |
-| Key interfaces | `git clone --recurse-submodules` and `git submodule update --init` consume `.gitmodules` lines 1–6. `git ls-tree HEAD services/` reports the two `160000` gitlink entries at `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` (customer) and `f9f72d1c37091f8845e3e3727515fa713ebe20b1` (warehouse). |
-| Data persistence | No runtime state. The pins are the only durable facts the aggregate holds, and they live in the single parent commit `395c1ce` ("Add two child repositories as Git submodules"). |
+| Key interfaces | `git clone --recurse-submodules` and `git submodule update --init` consume `.gitmodules` lines 1–6. `git ls-tree HEAD services/` reports the two `160000` gitlink entries at `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` (customer) and `5f61e29f6a058770f6af42fd25647f0066ac60f9` (warehouse). |
+| Data persistence | No runtime state. The pins are the only durable facts the aggregate holds, and they live in the parent tree, whose HEAD is `aa4d03b` — the ninth commit, preceded by `395c1ce` ("Add two child repositories as Git submodules") and by the three warehouse submodule updates `85a1000`, `3c97a83` and `478b013` that moved the warehouse gitlink. |
 | Scaling considerations | No runtime footprint to scale; each child scales or fails independently. The aggregate provides no place where a cross-service invariant, shared configuration or integration adapter could be expressed, so a future composed system needs a new component rather than a change here. |
 
 ### 5.2.2 C2 — Customer Orders HTTP Application
@@ -3560,9 +3578,9 @@ The token returned by `login` at line 38 is a formatted string, `token-<user_id>
 | --- | --- |
 | Purpose and responsibilities | Turn the exported app into a listening server: resolve the port, call `app.listen(port)`, and print one startup line. |
 | Technologies | Three lines of CommonJS (`src/index.js`), relying on Express's inheritance of Node's `http.Server`; `process.env.PORT` is the only environment variable read anywhere in the checkout. |
-| Key interfaces | `require('./server')` (line 1) is the only inbound edge. The outbound effect is a listener on `PORT` or `3000` (line 2) plus `console.log('warehouse API listening on <port>')` (line 3). |
+| Key interfaces | `require('./server')` (line 1) is the only inbound edge. The outbound effect is a listener on `PORT` or `3000` (line 2) plus `console.log('warehouse API listening on <port>')` (line 3). This is the only `listen(` call site in product code; the e2e harness opens a listener of its own, but only on a loopback probe socket it closes before hand-over. |
 | Data persistence | None. |
-| Scaling considerations | One process binds one port, and the repository defines no cluster, `PM2`, container or supervisor configuration. A documentation-to-code discrepancy follows from the split: `package.json` line 5 sets `start` to `node src/server.js`, a module that only exports the app, so `npm start` — the command the child README documents — builds the app and exits without serving traffic. Only `node src/index.js` listens. The split itself is useful: it lets the test suite import the app without binding a port. |
+| Scaling considerations | One process binds one port, and the repository defines no cluster, `PM2`, container or supervisor configuration. A documentation-to-code discrepancy follows from the split: `package.json` line 5 sets `start` to `node src/server.js`, a module that only exports the app, so `npm start` — the command the child README documents — builds the app and exits without serving traffic. Only `node src/index.js` listens. The split itself pays off twice: it lets `test/routes.test.js` import the app without binding a port, and it gives `test/e2e/shipment-flow.test.js` a product entry point to spawn as its own process with `PORT` supplied. |
 
 ### 5.2.8 C8 — Warehouse In-Process Store
 
@@ -3588,11 +3606,11 @@ The token returned by `login` at line 38 is a formatted string, `token-<user_id>
 
 | Aspect | Detail |
 | --- | --- |
-| Purpose and responsibilities | Assert one contract — that `GET /health` answers 200 with `{status: 'ok'}` — against a real listening server. |
-| Technologies | `node:test` runner with `node:assert/strict`, the global `fetch` client, and no test dependency at all (`devDependencies` is empty). |
-| Key interfaces | `require('../src/server')` (line 3); `app.listen(0)` for an ephemeral port (line 8); `fetch('http://127.0.0.1:<port>/health')` (line 11); `server.close()` in `finally` (line 15). |
-| Data persistence | None written or cleared; the single test touches no store, so no reset mechanism was needed. |
-| Scaling considerations | Not applicable at one test. The suite demonstrates the socket-level verification path the Python suite does not use, and the comment at lines 5–6 promises "a single validation contract" that the file does not actually contain. |
+| Purpose and responsibilities | Assert two contracts across two files: that `GET /health` answers 200 with `{status: 'ok'}` on an in-process ephemeral listener, and that the shipment journey — intake, reservation, dispatch, shipment read-back and inventory read-back — holds against the service running as its own process. |
+| Technologies | `node:test` runner with `node:assert/strict`, the global `fetch` client, plus `node:net` for the port probe, `node:child_process.spawn`, `node:path` and `AbortSignal.timeout` composed with `AbortSignal.any`; no test dependency at all (`devDependencies` is empty). |
+| Key interfaces | `routes.test.js`: `require('../src/server')` (line 3); `app.listen(0)` for an ephemeral port (line 8); `fetch('http://127.0.0.1:<port>/health')` (line 11); `server.close()` in `finally` (line 15). `e2e/shipment-flow.test.js`: `probe.listen(0, '127.0.0.1')` then `probe.close()` to reserve a free port (lines 27–34); `spawn(process.execPath, [ENTRY], {env: {...process.env, PORT}})` (lines 36–40); a `/health` readiness loop inside a 10 s deadline with a 100 ms interval and a 2 s per-attempt bound (lines 63–111); five requests each carrying `AbortSignal.timeout(5000)` (lines 140–231); `SIGTERM` with a 5 s `SIGKILL` escalation in `finally` (lines 115–132). |
+| Data persistence | The health probe writes nothing, so it needs no reset. The journey writes both Maps of the child it spawns — an inventory item and a shipment, with the reserved quantity falling from 10 to 6 — and isolates by owning that process, so the state it mutates dies with the child instead of being cleared. |
+| Scaling considerations | Not applicable at two tests, although the journey's cost is process start-up plus a readiness poll rather than a single in-process call; it still completes in roughly 0.18 s on the measured host. The two files together demonstrate both Node transports — the in-process listener the Python suite does not use, and a spawned-process lane that neither suite had before — while the comment at `routes.test.js` lines 5–6 still promises "a single validation contract" that its own file does not contain. |
 
 ### 5.2.11 Component Interaction Diagram
 
@@ -3615,7 +3633,8 @@ flowchart TB
     C7["C7 src/index.js<br/>PORT or 3000"]
     C6["C6 src/server.js<br/>6 handlers"]
     C8[("C8 inventory / shipments")]
-    C10["C10 node --test suite<br/>1 test, port 0"]
+    C10A["C10 routes.test.js<br/>health probe on port 0"]
+    C10B["C10 e2e/shipment-flow.test.js<br/>spawns the service, 1 journey"]
   end
   C1MOD -->|"mounts"| C2
   C1MOD -->|"mounts"| C6
@@ -3626,11 +3645,13 @@ flowchart TB
   C9 -->|"clear per test"| C4
   C7 -->|"require ./server"| C6
   C6 -->|"read/write"| C8
-  C10 -->|"import app, listen(0)"| C6
+  C10A -->|"import app, listen(0)"| C6
+  C10B -->|"spawn with PORT"| C7
+  C10B -->|"poll /health, issue five requests"| C6
   C4 -.->|"no edge: no shared code, store or call"| C8
 ```
 
-Two edges are worth stating explicitly because their absence is architectural: C6 is never reached from C5 or C2, and C4 is never read by C8. Dependency injection is likewise absent — C2 receives C3 through a framework mechanism and C4 through a module global, while C6 instantiates C8 in its own module scope.
+Two edges are worth stating explicitly because their absence is architectural: C6 is never reached from C5 or C2, and C4 is never read by C8. Dependency injection is likewise absent — C2 receives C3 through a framework mechanism and C4 through a module global, while C6 instantiates C8 in its own module scope. The one edge that does cross a process boundary and return is the journey lane: `C10 e2e/shipment-flow.test.js` spawns C7's entry point, then addresses C6 over loopback until it stops the child.
 
 ### 5.2.12 State Transition Diagrams
 
@@ -3729,7 +3750,6 @@ The three requests are independent: nothing is carried between them except the `
 | --- | --- | --- | --- |
 | `pytest -q` | In-process ASGI call; no socket | `setup_function` clears three stores, one request, assertions on status and one field | Store clearing before each of the 4 tests |
 | `node --test` | Real TCP on port `0` | Discover `test/*.test.js`, bind, `fetch` `/health`, assert status and body, close in `finally` | Fresh process per run, socket teardown; no store reset needed |
-
 
 ## 5.3 Technical Decisions
 
@@ -3867,12 +3887,11 @@ flowchart TD
 | ADR-05 | Framework-native validation and error output; no central handler | Implemented: no `exception_handler`, no error middleware; guards raise or return `{error}` | A unified envelope would be a client-visible contract change across all 13 operations |
 | ADR-06 | Exact pins for direct dependencies; no lockfile; runtime and test dependencies undivided | Implemented: `requirements.txt` lines 1–4; `package.json` lines 6–7 with empty `devDependencies` | A lockfile would make the Node tree reproducible; a dev split would shrink the runtime surface |
 | ADR-07 | No authentication enforcement; credential check only, token unverified, passwords plaintext | Implemented: `main.py` line 30, lines 33–38 | Enforcement would invalidate the current order journey, which needs no credential at any step |
-| ADR-08 | Node app construction split from binding, with `start` pointing at the constructing module | Implemented: `server.js` line 53 exports; `index.js` line 3 binds; `package.json` line 5 sets `start` to `server.js`. Documented behaviour diverges: the child README documents `npm start`, which never listens | Pointing `start` at `src/index.js` would make the documented command serve traffic, and leave tests importing `src/server` as they do now |
+| ADR-08 | Node app construction split from binding, with `start` pointing at the constructing module | Implemented: `server.js` line 53 exports; `index.js` line 3 binds; `package.json` line 5 sets `start` to `server.js`. Documented behaviour diverges: the child README documents `npm start`, which never listens | Pointing `start` at `src/index.js` would make the documented command serve traffic, and leave `routes.test.js` importing `src/server` as it does now while the journey test keeps spawning `src/index.js` |
 | ADR-09 | Aggregate the two children as git submodules rather than vendoring them | Implemented: `.gitmodules` lines 1–6; two `160000` entries in the parent tree | Vendoring would remove the recursion requirement and the pinned-commit semantics documented in `README.md` line 9 |
-| ADR-10 | Divergent test transports with deliberately thin coverage | Implemented: in-process `TestClient` (4 tests) versus real socket `fetch` (1 test); gaps named in child `README.md` line 13 of each | Converging on one transport would let both suites assert the same contracts, and closing the named gaps is the precondition for any claim of end-to-end coverage |
+| ADR-10 | Three test transports, with coverage that stops short of both journeys | Implemented: in-process `TestClient` (4 tests), an in-process ephemeral listener (1 test) and a spawned service addressed over loopback (1 journey in 235 lines). One journey — the warehouse shipment path — is now proven end to end; the purchase journey and the declared warehouse boundary cases are not, and gaps are named in child `README.md` line 13 of each | Converging on one transport would let both suites assert the same contracts, and closing the remaining gaps — the purchase journey plus the warehouse rejection paths — is the precondition for any complete claim of end-to-end coverage |
 
-Two records merit emphasis because they are the ones a reader is most likely to mistake for defects rather than decisions. ADR-04 explains why every restart wipes the dataset: with no persistence tier, the empty-on-import state is also the only clean state the Python suite can rely on. ADR-08 explains why the documented warehouse start command does not serve traffic: the export/bind split is what lets `node --test` import the app without opening a port, and the `start` script was pointed at the wrong side of that split.
-
+Two records merit emphasis because they are the ones a reader is most likely to mistake for defects rather than decisions. ADR-04 explains why every restart wipes the dataset: with no persistence tier, the empty-on-import state is also the only clean state the Python suite can rely on. ADR-08 explains why the documented warehouse start command does not serve traffic: the export/bind split is what lets `node --test` import the app without opening a port, and the `start` script was pointed at the wrong side of that split — while `test/e2e/shipment-flow.test.js` spawns the other side, so the split now serves both a module-level import and a process-level journey. ADR-10 is the one record whose status changed with the code: two transports became three, and one of the two declared journeys moved from absent to proven.
 
 ## 5.4 Cross-Cutting Concerns
 
@@ -3978,10 +3997,9 @@ Two SLAs are therefore meaningful to state explicitly, because they are the nega
 | Second replica added | Divergence: each process answers from its own stores, so stock and shipments disagree | None — the services must be run as a single replica to preserve consistency | No shared store, no session affinity mechanism |
 | Corrupted or stranded write | Stock decremented with no matching order or shipment | No compensating route exists; the only remedy is a restart, which destroys everything | `main.py` lines 59–61; `server.js` lines 31–34 |
 | Accidental deletion of a record | Not applicable — no delete route exists | Data can only be lost wholesale, never selectively | Route registration set |
-| Lost source code or wrong child commit | Cannot rebuild the exact system | `git submodule update --init` restores each child at the pinned commit (`04259f8`, `f9f72d1`) | `.gitmodules`; parent tree gitlinks; `README.md` line 9 |
+| Lost source code or wrong child commit | Cannot rebuild the exact system | `git submodule update --init` restores each child at the pinned commit (`04259f8`, `5f61e29`). Because no tag exists, the restoration depends on the remotes still holding those SIDs; the warehouse child's pin is its fourth commit, so an earlier state of that package is also reachable from its own history | `.gitmodules`; parent tree gitlinks; `README.md` line 9 |
 
 Recovery capability is therefore confined to the code: the pinned submodule commits are the only recoverable artefact, and they reproduce the service, not its data. No backup, export, snapshot, replay log or warm standby exists, and no RPO or RTO target is defined, so the effective recovery point objective is unbounded data loss and the recovery time objective is the time to reinstall dependencies and restart a process. Any operator deploying this system must supply durability outside the repository — and must accept that the services offer no export path to seed it from.
-
 
 ## 5.5 References
 
@@ -3996,17 +4014,17 @@ Recovery capability is therefore confined to the code: the pinned submodule comm
 - `services/customer-orders-api/app/__init__.py` — establishes the zero-byte package marker that lets `app.main` import through the package path
 - `services/customer-orders-api/app/__pycache__/` — establishes that the suite has been executed with CPython 3.12, the interpreter named by the bytecode cache files
 - `services/customer-orders-api/tests/test_routes.py` — establishes the in-process `TestClient` transport, the store-clearing `setup_function` (lines 6–9) and the four asserted contracts
-- `services/warehouse-catalogue-api/` — establishes the warehouse service as a four-item deployable unit (`package.json`, `README.md`, `src/`, `test/`) with no lockfile and no node_modules committed
+- `services/warehouse-catalogue-api/` — establishes the warehouse service as a four-item deployable unit (`package.json`, `README.md`, `src/`, `test/`) with no lockfile and no node_modules committed, and — inside `test/` — a second, process-level test file
 - `services/warehouse-catalogue-api/package.json` — establishes identity and privacy (`"private": true`), the `start` and `test` scripts (line 5), the single exact dependency `express: 4.21.2`, and the empty `devDependencies`
-- `services/warehouse-catalogue-api/README.md` — establishes the service scope (line 3), the documented `npm install` / `npm start` commands, and the statement that only the health route is tested (line 13)
+- `services/warehouse-catalogue-api/README.md` — establishes the service scope (line 3), the documented `npm install` / `npm start` commands, and the statement that only the health route is tested (line 13) — a statement the e2e file has since outgrown
 - `services/warehouse-catalogue-api/src/server.js` — establishes the single Express app, `express.json()` as the only middleware (line 3), the two `Map` stores (lines 5–6), all six handlers with their guards and `{error}` envelope (lines 8–51), the size-derived shipment id (line 32) and the app export (line 53)
-- `services/warehouse-catalogue-api/src/index.js` — establishes the only `listen(` call site, the `PORT`/`3000` default, and the sole application log statement
+- `services/warehouse-catalogue-api/src/index.js` — establishes the only product-code `listen(` call site, the `PORT`/`3000` default, and the sole application log statement; the journey test spawns this file
 - `services/warehouse-catalogue-api/test/routes.test.js` — establishes the real-socket test transport (`app.listen(0)`, global `fetch`, `finally` teardown) and the single health assertion
-- Terminal verification of both repositories (`git ls-tree HEAD services/`, `git submodule status`, `git log`, recursive `grep` across all tracked `.py`, `.js`, `.json`, `.md`, `.txt` files) — established the pins `04259f8` / `f9f72d1` under parent commit `395c1ce`, and the absence of any authentication header handling, hashing, TLS, CORS, idempotency, retry, timeout, rate limit, metrics, tracing, timestamp/audit field, Dockerfile, CI definition, lockfile or environment file anywhere in the checkout
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — establishes the second Node transport: a reserved loopback port, a spawned `src/index.js`, a bounded readiness poll, five requests and a `SIGTERM`-to-`SIGKILL` teardown
+- Terminal verification of both repositories (`git ls-tree HEAD services/`, `git submodule status`, `git log`, recursive `grep` across all tracked `.py`, `.js`, `.json`, `.md`, `.txt` files) — established the pins `04259f8` / `5f61e29` under parent HEAD `aa4d03b`, the single-commit customer history against the four-commit warehouse history, and the absence of any authentication header handling, hashing, TLS, CORS, idempotency, retry, timeout in product code, rate limit, metrics, tracing, timestamp/audit field, Dockerfile, CI definition, lockfile or environment file anywhere in the checkout
 - [web] Express 4.21.2 `lib/express.js` and body-parser 1.20.3 `lib/types/json.js` + README (https://raw.githubusercontent.com/expressjs/express/4.21.2/lib/express.js; https://raw.githubusercontent.com/expressjs/body-parser/1.20.3/lib/types/json.js) — confirmed that `express.json()` enforces a default request-body limit of `'100kb'`, so oversized bodies are rejected before any handler runs
 - [web] Uvicorn 0.34.0 `uvicorn/config.py` and `uvicorn/main.py` (https://raw.githubusercontent.com/encode/uvicorn/0.34.0/uvicorn/config.py) — confirmed the defaults that apply to the documented run command: `--workers` 1 (unless `WEB_CONCURRENCY` is set), `--timeout-keep-alive` 5 s, no `--limit-concurrency` cap
 - [web] FastAPI 0.115.6 `fastapi/applications.py` (https://raw.githubusercontent.com/fastapi/fastapi/0.115.6/fastapi/applications.py) — confirmed that constructing `FastAPI()` without overriding `docs_url`, `redoc_url` or `openapi_url` mounts `/docs`, `/redoc` and `/openapi.json`, which is the customer service's only introspection surface
-
 
 # 6. SYSTEM COMPONENTS DESIGN
 
@@ -4021,7 +4039,7 @@ It is **not** a distributed system. No service calls another, no registry exists
 | Criterion | Position in this repository | Evidence |
 | --- | --- | --- |
 | Distinct service components | Present — exactly two deployable units, mounted as gitlinks | `git ls-tree HEAD services/` (`160000` entries); `.gitmodules` lines 1–6 |
-| Independent version identity | Present — each child pinned at one commit (`04259f8`, `f9f72d1`) | Parent tree gitlinks; single-commit history in each child |
+| Independent version identity | Present — each child pinned by gitlink (`04259f8`, `5f61e29`) | Parent tree gitlinks; the customer child holds a single commit, the warehouse child four (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`) |
 | Inter-service communication | Absent — neither import graph leaves its own stack, no HTTP client in either manifest is used at runtime | `app/main.py` lines 1–3; `src/server.js` line 1; §6.1.2.2 |
 | Service discovery | Absent — no registry, no peer address, no service name; the only environment variable read anywhere is `PORT` | `src/index.js` line 2; zero references to any discovery mechanism in the checkout |
 | Load balancing | Absent in code — one listener per process, no proxy, upstream or sticky-session mechanism | `src/index.js` line 3; child `README.md` line 7 |
@@ -4038,8 +4056,7 @@ It is **not** a distributed system. No service calls another, no registry exists
 
 A third component, the parent repository, executes nothing: it holds `.gitmodules` (lines 1–6), a scan-contract `README.md`, and the two commit pins. It supplies no runtime, no configuration and no integration fabric, so it is never a hop in a request path (see §5.2.1).
 
-Two properties of this inventory drive every finding that follows. First, the deployable unit is the submodule: the gitlink is the only version boundary the system enforces, and it is the only artefact from which the system can be rebuilt. Second, the two services share no identifier space — orders reference product UUIDs generated at `main.py` line 42, shipments reference caller-supplied SKUs stored at `server.js` line 17, and no record in either service names a record in the other — so a future integration would need a mapping that does not exist today. Figure 6.1-1 (§6.1.5) shows the complete set of runtime edges, including the absent one.
-
+Two properties of this inventory drive every finding that follows. First, the deployable unit is the submodule: the gitlink is the only version boundary the system enforces, and it is the only artefact from which the system can be rebuilt — the warehouse pin has already moved once, from its fixture commit to `5f61e29`, which is exactly what a gitlink-only identity allows. Second, the two services share no identifier space — orders reference product UUIDs generated at `main.py` line 42, shipments reference caller-supplied SKUs stored at `server.js` line 17, and no record in either service names a record in the other — so a future integration would need a mapping that does not exist today. Figure 6.1-1 (§6.1.5) shows the complete set of runtime edges, including the absent one.
 
 ### 6.1.2 Service Components
 
@@ -4051,7 +4068,7 @@ Three boundaries coincide in this checkout: the **git boundary** (a submodule pi
 
 | Boundary dimension | Customer Orders API | Warehouse Catalogue API |
 | --- | --- | --- |
-| Deployable unit | Gitlink `04259f8`, mounted at `services/customer-orders-api` | Gitlink `f9f72d1`, mounted at `services/warehouse-catalogue-api` |
+| Deployable unit | Gitlink `04259f8`, mounted at `services/customer-orders-api` | Gitlink `5f61e29`, mounted at `services/warehouse-catalogue-api` |
 | Dependency manifest | `requirements.txt` — 4 exact pins, no dev split | `package.json` — `express` 4.21.2 only, empty `devDependencies` |
 | Process and address | One uvicorn process, documented at `127.0.0.1:8000` (`README.md` line 7) | One Node process, `process.env.PORT` or `3000` (`src/index.js` lines 2–3) |
 | Failure domain | Total: process exit discards `users`, `products`, `orders` | Total: process exit discards `inventory`, `shipments` |
@@ -4071,7 +4088,7 @@ The responsibilities are cleanly disjoint at the code level and **overlapping at
 No inter-service communication exists. This is not an inference from missing configuration; it follows from three inspected facts:
 
 - **Both import graphs are closed.** `app/main.py` imports only `fastapi`, `pydantic` and `uuid` (lines 1–3); `src/server.js` requires only `express` (line 1). Neither names the other's host, path or record.
-- **No HTTP client is used at runtime.** `httpx==0.28.1` appears in `requirements.txt` line 4, but is imported nowhere in any `.py` file — it is the transport beneath `fastapi.testclient` used at `tests/test_routes.py` line 1. The Node package declares no HTTP client at all; its only outbound call in the whole checkout is its own health probe in `test/routes.test.js` line 11.
+- **No HTTP client is used at runtime.** `httpx==0.28.1` appears in `requirements.txt` line 4, but is imported nowhere in any `.py` file — it is the transport beneath `fastapi.testclient` used at `tests/test_routes.py` line 1. The Node package declares no HTTP client at all. Its only outbound calls in the whole checkout are self-addressed ones: the health probe against its own in-process listener (`test/routes.test.js` line 11) and the readiness polls plus five journey requests against the child process it spawns (`test/e2e/shipment-flow.test.js`).
 - **No asynchronous transport exists.** No broker client, queue, topic, webhook route, callback or event emitter appears in either manifest or source tree.
 
 | Channel | Direction | Mechanism | Evidence |
@@ -4079,7 +4096,8 @@ No inter-service communication exists. This is not an inference from missing con
 | External client to customer service | Inbound, caller-initiated | HTTP/1.1 + JSON over ASGI, request/response only | `main.py` lines 21–73; `README.md` line 7 |
 | External client to warehouse service | Inbound, caller-initiated | HTTP/1.1 + JSON over Node `http.Server`, request/response only | `server.js` lines 8–51; `src/index.js` line 3 |
 | Test to customer app | In-process, no socket | ASGI call through `TestClient` | `tests/test_routes.py` line 4 |
-| Test to warehouse app | Loopback TCP on an ephemeral port | `app.listen(0)` plus global `fetch` | `test/routes.test.js` lines 8–15 |
+| Test to warehouse app, in-process | Loopback TCP on an ephemeral port | `app.listen(0)` plus global `fetch` | `test/routes.test.js` lines 8–15 |
+| Test to warehouse app, spawned process | Loopback TCP on a parent-reserved port | `spawn` of `src/index.js` with `PORT`, `/health` readiness poll, five `fetch` calls, `SIGTERM` teardown | `test/e2e/shipment-flow.test.js` lines 27–40, 63–111, 140–231 |
 | Parent to child | Source checkout, not runtime | Git over HTTPS at the pinned commits | `.gitmodules` lines 3, 6 |
 | Customer service to warehouse service | **None** | — | Closed import graphs; no client dependency in either manifest |
 
@@ -4094,7 +4112,7 @@ There is no discovery mechanism of any kind: no registry, no service name, no DN
 | Registry or catalogue | None — no Consul, Eureka, etcd, or cloud service-discovery client in either manifest | `requirements.txt` lines 1–4; `package.json` line 6 |
 | Peer addressing | None — no code reads a URL, host or port belonging to the other service | Text search across every `.py`, `.js`, `.json`, `.txt` and `.md` file |
 | Address publication | None — neither service prints or serves its own reachable address beyond the Node startup log line | `src/index.js` line 3; no address endpoint among the 13 operations |
-| Health-based registration | None — both services expose `/health`, but nothing consumes it inside the system | `main.py` lines 21–23; `server.js` line 8; §5.4.1 |
+| Health-based registration | None — both services expose `/health`, but nothing inside the system consumes it; only the journey test consumes it, as a start-up gate | `main.py` lines 21–23; `server.js` line 8; §5.4.1 |
 
 The two services also resolve their own address differently, which matters to any future discovery layer. The customer service's address is a **documented constant**, `127.0.0.1:8000` (`README.md` line 7), fixed in prose rather than code and bound to loopback, so it is unreachable from another host without changing the invocation. The warehouse service's address is **resolved at boot** from `PORT` with a `3000` default (`src/index.js` line 2) and announced only in a stdout line. Neither address is discoverable by a client; both must be supplied out of band.
 
@@ -4107,7 +4125,7 @@ No load balancing exists in the repository. There is no reverse proxy, upstream 
 | Listener count per service | Exactly one; no cluster module, no `--workers`, no process manager | `src/index.js` line 3; `README.md` line 7 (host and port only) |
 | Reachability of a fronting balancer | Warehouse binds all interfaces (no host argument), so any host-level balancer could reach it; customer is documented on loopback only | `src/index.js` line 3; `README.md` line 7 |
 | Session affinity | Not implemented, and would be insufficient — state is per process, not per session | `main.py` line 6; `server.js` lines 5–6 |
-| Graceful drain, health gating | No signal handlers, startup or shutdown hooks, or readiness endpoint to gate traffic | No `lifespan`, `on_event`, `process.on` or `SIGTERM` handler exists |
+| Graceful drain, health gating | No signal handlers, startup or shutdown hooks, or readiness endpoint to gate traffic | No `lifespan`, `on_event`, `process.on` or `SIGTERM` handler exists in product code |
 | Tuning knobs exposed | None: no keep-alive, connection-limit, or timeout option is set by the repository | Absent from both manifests and both entry files |
 
 The architectural consequence is decisive: **balancing across replicas splits the data.** A second replica of either service starts empty and diverges on the first write, so a balancer distributing requests would alternate between contradictory answers about stock, orders and shipments (§6.1.3.1, §6.1.4.4). Any load-balancing design for this system must therefore be understood as fan-out over a stateless-at-rest but stateful-in-memory pair of services, and requires a shared store that does not exist.
@@ -4120,11 +4138,11 @@ No circuit breaker exists, and none is needed by the delivered code, because the
 | --- | --- | --- |
 | Closed/open state tracking, failure threshold | Absent | No such code, dependency or configuration in the checkout |
 | Half-open probe, recovery trial | Absent | Same |
-| Timeout budget per call | Absent — no handler timeout, request deadline or client timeout is configured in either service | No timeout option in either entry path |
+| Timeout budget per call | Absent in product code — no handler timeout, request deadline or client timeout is configured in either service. The only timeouts in the checkout are the test harness's own bounds on its readiness poll and requests | No timeout option in either entry path; `test/e2e/shipment-flow.test.js` lines 12–21 |
 | Bulkhead or concurrency limit | Absent — uvicorn runs its default single worker with no concurrency limit; the Node event loop is the only limit | `README.md` line 7; `src/index.js` line 3 |
 | Fallback path when a dependency fails | Absent — there is no dependency to fall back from | Closed import graphs |
 
-The only bounding behaviour that exists is supplied by framework defaults rather than by design: `express.json()` rejects bodies above its 100 kb default with 413 before a handler runs (`server.js` line 3), and uvicorn applies its default keep-alive with no concurrency ceiling (§5.4.5). Both services do expose a liveness route, which is the one element a breaker or a probe could consume — but nothing inside the system does.
+The only bounding behaviour that exists is supplied by framework defaults rather than by design: `express.json()` rejects bodies above its 100 kb default with 413 before a handler runs (`server.js` line 3), and uvicorn applies its default keep-alive with no concurrency ceiling (§5.4.5). Both services do expose a liveness route, which is the one element a breaker or a probe could consume — but nothing inside the system does, and the single consumer anywhere in the checkout is the journey test's readiness gate.
 
 #### 6.1.2.6 Retry and Fallback Mechanisms
 
@@ -4142,7 +4160,6 @@ Because the client will retry regardless, the practical question is which operat
 | `POST /shipments/:id/dispatch` (`server.js` 44–51) | Second attempt answers 409 `shipment cannot be dispatched`; the transition applies once | Effect safe, response not repeatable |
 
 The fallback position is equally thin: a request that fails produces a framework-default error rather than a degraded success — `{"detail": …}` from FastAPI's handler, an HTML page carrying the message from Express when no error middleware is registered (§5.4.3). Derived guidance for an operator follows from the table: retry only the `GET` routes and the two duplicate-guarded creates, and treat the three unguarded writes as at-most-once operations that require an out-of-band reconciliation step the repository does not provide.
-
 
 ### 6.1.3 Scalability Design
 
@@ -4222,7 +4239,6 @@ No capacity target, throughput figure or benchmark exists in the repository, so 
 
 Planning therefore proceeds in the opposite order from a typical system: the dataset's live size sets memory, memory sets the practical record ceiling, the record ceiling sets how long the process can run before a restart becomes attractive, and the restart discards everything — which is the recovery position documented in §5.4.6 and revisited in §6.1.4.2.
 
-
 ### 6.1.4 Resilience Patterns
 
 Resilience in this system is a property of omission: there is no retry, no replica, no backup and no failover, so the services are robust against *invalid requests* and fragile against *any interruption*. The pattern that is implemented deliberately is guard-clause validation at the edge; every other pattern below is reported as absent, with the de-facto behaviour that stands in its place.
@@ -4240,11 +4256,11 @@ The one deliberate fault-tolerance mechanism is **reject-before-write**. Every g
 | Concurrent requests on the Node service | One event loop, so each handler runs to completion without interleaving inside the process | Safe in-process; nothing protects across processes |
 | Process or host failure | No supervisor, health policy or restart mechanism exists | Total loss of state; recovery is manual |
 
-Absent outright: timeouts of any kind, retries, circuit breakers, bulkheads, rate limiting, graceful shutdown (no `SIGTERM` handler, no `lifespan` hook, no `process.on`), connection draining, and any supervisor or restart policy. Both services also expose a liveness route that reads no state, so a fault-tolerance controller could not distinguish a healthy process from an empty one.
+Absent outright: timeouts of any kind in product code, retries, circuit breakers, bulkheads, rate limiting, graceful shutdown (no `SIGTERM` handler, no `lifespan` hook, no `process.on`), connection draining, and any supervisor or restart policy. Both services also expose a liveness route that reads no state, so a fault-tolerance controller could not distinguish a healthy process from an empty one.
 
 #### 6.1.4.2 Disaster Recovery Procedures
 
-The recovery position is set out scenario by scenario in §5.4.6; this sub-section records it as a service-architecture procedure. The only durable asset the system has is **source code at pinned commits** — `04259f8` for the customer service and `f9f72d1` for the warehouse service, as recorded by the parent's gitlinks. No data asset exists to recover.
+The recovery position is set out scenario by scenario in §5.4.6; this sub-section records it as a service-architecture procedure. The only durable asset the system has is **source code at pinned commits** — `04259f8` for the customer service and `5f61e29` for the warehouse service, as recorded by the parent's gitlinks. No data asset exists to recover.
 
 | Asset | Recoverable | Mechanism |
 | --- | --- | --- |
@@ -4273,7 +4289,7 @@ There is no data redundancy. Each record has exactly one copy, held by one proce
 | Write-ahead or redo log | Absent | Mutations are in-place assignments to heap objects (`main.py` line 59; `server.js` lines 31, 48–49) |
 | Read cache or secondary copy | Absent | Every read is served from the single in-process store |
 
-Adding a second instance produces redundancy of *code* and divergence of *data* — the inverse of what redundancy is for: the two copies disagree from the first write, and `SHP-<n>` identifiers are issued independently by each (`server.js` line 32). The only duplicated thing in the checkout is behaviour assertion: the two route suites re-check `/health`, in different transports (`tests/test_routes.py` lines 11–12; `test/routes.test.js` lines 7–17).
+Adding a second instance produces redundancy of *code* and divergence of *data* — the inverse of what redundancy is for: the two copies disagree from the first write, and `SHP-<n>` identifiers are issued independently by each (`server.js` line 32). The only duplicated thing in the checkout is behaviour assertion: the two route suites re-check the health contract in different transports (`tests/test_routes.py` lines 11–12; `test/routes.test.js` lines 7–17), and `test/e2e/shipment-flow.test.js` re-checks six warehouse routes end to end against a process of its own.
 
 #### 6.1.4.4 Failover Configurations
 
@@ -4303,7 +4319,6 @@ No degradation policy is declared, and the code affords no lever with which to d
 
 The one degradation lever that exists is external: stop routing traffic to the process. Applying it discards whatever state that process held, so it is a restart in disguise rather than a graceful degradation. Near-term hardening that the delivered code would accept without new components is limited to the edges — an explicit `NODE_ENV` to suppress stack traces in 500 responses, and an operator-side rate limit in front of both listeners.
 
-
 ### 6.1.5 Architecture Diagrams
 
 The three diagrams below carry the section's structural claims. Each is labelled with a figure number, and each encodes absences as explicitly as presences: a dotted edge marked *no call* and a subgraph titled *absent* are the primary content, not annotation.
@@ -4318,7 +4333,7 @@ flowchart TB
     OPERATOR["Operator shell<br/>git, pip, npm, uvicorn, node"]
   end
   subgraph Aggregate["Parent aggregate — no runtime"]
-    GITLINKS[".gitmodules and two gitlinks<br/>04259f8 / f9f72d1"]
+    GITLINKS[".gitmodules and two gitlinks<br/>04259f8 / 5f61e29"]
   end
   subgraph OrdersService["customer-orders-api — one process"]
     ORDERS_HTTP["uvicorn 0.34.0<br/>127.0.0.1:8000"]
@@ -4399,7 +4414,6 @@ flowchart TD
 
 Read together, the three figures state the section's conclusion: two independently deployable services with well-guarded edges, no integration fabric, one valid replica each, and recovery resting entirely on the pinned commits. The absence of a balancer, registry, breaker, replica and backup is not a gap in configuration that an operator can close — each would require a component the repository does not contain, and the first of them (a shared store) is a pre-condition for the other four.
 
-
 ### 6.1.6 References
 
 - `README.md` (repository root) — established that the checkout is an intentionally metadata-only aggregate of two child services and that each child is analysed at the commit pinned by the parent.
@@ -4411,16 +4425,15 @@ Read together, the three figures state the section's conclusion: two independent
 - `services/customer-orders-api/requirements.txt` — established the four exact `==` pins (FastAPI 0.115.6, uvicorn 0.34.0, pytest 8.3.4, httpx 0.28.1), the absence of any resilience or telemetry library, and that `httpx` exists solely as the test client's transport.
 - `services/customer-orders-api/README.md` — established the documented run command and loopback bind `127.0.0.1:8000` (line 7), the `pytest -q` entry point, and the recorded analysis gaps.
 - `services/customer-orders-api/tests/test_routes.py` — established the in-process `TestClient` transport, the reliance on `setup_function` to clear the shared stores, and the single `httpx` usage path.
-- `services/warehouse-catalogue-api/` — established the Node service's full surface: manifest, README, two source files, one test module.
-- `services/warehouse-catalogue-api/src/server.js` — established the Express app and `express.json()` only middleware (lines 1–3), the two `Map` stores (lines 5–6), the six operations (lines 8–51), the non-transactional decrement-then-insert write (lines 31–34), the `SHP-<n>` identifier derivation (line 32), the one-way dispatch transition (lines 44–51), the `{error}` envelope, and the absence of `try`/`catch` and error middleware.
-- `services/warehouse-catalogue-api/src/index.js` — established the only `listen` call, the `process.env.PORT || 3000` resolution (line 2) as the sole environment read in the checkout, the all-interface bind, and the single startup log line.
+- `services/warehouse-catalogue-api/` — established the Node service's full surface: manifest, README, two source files, and two test files, the second under `test/e2e/`.
+- `services/warehouse-catalogue-api/src/server.js` — established the Express app and `express.json()` only middleware (lines 1–3), the two `Map` stores (lines 5–6), the six operations (lines 8–51), the non-transactional decrement-then-insert write (lines 31–34), the `SHP-<n>` identifier derivation (line 32), the one-way dispatch transition (lines 44–51), the `{error}` envelope, and the absence of `try`/`catch` and error middleware in product code.
+- `services/warehouse-catalogue-api/src/index.js` — established the only product-code `listen` call, the `process.env.PORT || 3000` resolution (line 2) as the sole environment read in the checkout, the all-interface bind, and the single startup log line.
 - `services/warehouse-catalogue-api/package.json` — established the identity and version, the `start` script pointing at the non-listening `src/server.js` (line 5), the single runtime dependency Express 4.21.2 (line 6), the empty `devDependencies`, and the absence of lockfile, `engines`, `type`, `main` and any resilience library.
-- `services/warehouse-catalogue-api/test/routes.test.js` — established the ephemeral-port `fetch` probe of `/health` (lines 7–17) as the only outbound call in the checkout and the single-test coverage position.
-- `services/warehouse-catalogue-api/README.md` — established the documented `npm install` / `npm start` / `npm test` commands and the recorded analysis gaps.
-- `services/warehouse-catalogue-api/src/` — contained the whole Express application and its bootstrap, confirming a single app object with two entry points.
-- Parent tree gitlinks (`git ls-tree HEAD services/`) — established the pinned commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1` as the system's only version identity and recovery artefact.
-- Full-checkout text search for `docker|kubernetes|helm|compose|nginx|terraform|CI|gunicorn|workers|replicas|autoscal|circuit|retry|backoff|timeout|liveness|readiness|redis|postgres|kafka|queue|load balanc|discovery|consul|eureka|envoy|istio` — returned no match in any file, establishing the absence of orchestration, discovery, load-balancing, resilience, messaging and persistence infrastructure.
-
+- `services/warehouse-catalogue-api/test/routes.test.js` — established the ephemeral-port `fetch` probe of `/health` (lines 7–17), the in-process half of the Node coverage position, and the comment at lines 5–6 that overstates that file.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — established the process-level half of the coverage position: a reserved loopback port, a `spawn` of `src/index.js` with `PORT`, a bounded readiness poll, five requests and a `SIGTERM`-to-`SIGKILL` teardown. It is the only place in the checkout where one process addresses another, and it still addresses no third party.
+- `services/warehouse-catalogue-api/README.md` — established the documented `npm install` / `npm start` / `npm test` commands and the recorded analysis gaps, whose end-to-end-journey item the e2e file has since outgrown.
+- Parent tree gitlinks (`git ls-tree HEAD services/`) — established the pinned commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9` as the system's only version identity and recovery artefact, with four warehouse commits behind the second pin and nine parent commits behind HEAD `aa4d03b`.
+- Full-checkout text search for `docker|kubernetes|helm|compose|nginx|terraform|CI|gunicorn|workers|replicas|autoscal|circuit|retry|backoff|timeout|liveness|readiness|redis|postgres|kafka|queue|load balanc|discovery|consul|eureka|envoy|istio` — returned no match in any product file, establishing the absence of orchestration, discovery, load-balancing, resilience, messaging and persistence infrastructure. The only `timeout` tokens anywhere in the checkout are the journey harness's own bounds on readiness attempts, requests and teardown.
 
 ## 6.2 Database Design
 
@@ -4435,9 +4448,9 @@ Both services hold their entire dataset in module-level collections created when
 | Perspective | Finding | Evidence |
 | --- | --- | --- |
 | Dependency manifests | Four Python pins (`fastapi`, `uvicorn`, `pytest`, `httpx`) and one Node dependency (`express`); no driver, ORM, migration tool, cache client or pool library in either | `services/customer-orders-api/requirements.txt` lines 1–4; `services/warehouse-catalogue-api/package.json` line 6 |
-| Datastore vocabulary | Text search of all 13 tracked files matches none of: `sqlite`, `sqlalchemy`, `postgres`, `psycopg`, `mysql`, `mongo`, `mongoose`, `redis`, `dynamodb`, `knex`, `sequelize`, `prisma`, `pool`, `replica`, `backup`, `snapshot`, `WAL`, `migration`, `schema`, `partition`, `retention`, `audit`, `timestamp`, `DATABASE_URL` | Full-checkout search; the only matches for any data-related term were `commit` in prose (`README.md` line 9) and `process.env.PORT` (`src/index.js` line 2) |
+| Datastore vocabulary | Text search of all 14 tracked files matches none of: `sqlite`, `sqlalchemy`, `postgres`, `psycopg`, `mysql`, `mongo`, `mongoose`, `redis`, `dynamodb`, `knex`, `sequelize`, `prisma`, `pool`, `replica`, `backup`, `snapshot`, `WAL`, `migration`, `schema`, `partition`, `retention`, `audit`, `timestamp`, `DATABASE_URL` | Full-checkout search; the only matches for any data-related term were `commit` in prose (`README.md` line 9) and `process.env.PORT` (`src/index.js` line 2) |
 | Declarative artifacts | No `*.sql` file, ORM model, schema file, seed script, migration directory, `Dockerfile`, compose file, IaC module, CI pipeline or lockfile anywhere in the checkout | `find` sweep over the whole tree returned no match for any of these artifact kinds |
-| History | Neither child repository ever held a datastore: each has one commit (`04259f8`, `f9f72d1`) on branches `2511_01` and `main`, and `git log --all --name-only` contains no path matching `sql`, `db`, `migrat`, `schema`, `cache` or `backup` | `git -C services/customer-orders-api log --all --name-only`; same for `services/warehouse-catalogue-api` |
+| History | Neither child repository ever held a datastore: the customer child has one commit (`04259f8`) and the warehouse child four (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`) on branches `2511_01` and `main`, and `git log --all --name-only` contains no path matching `sql`, `db`, `migrat`, `schema`, `cache` or `backup` in any of them | `git -C services/customer-orders-api log --all --name-only`; same for `services/warehouse-catalogue-api` |
 | File I/O | Neither service reads or writes a file; there is no `open(`, `fs`, `readFile`, `writeFile`, `json.dump` or `pickle` call in any source file | Text search of both source trees |
 | Data-tier access control | Not applicable — there is no database role, grant, schema privilege or connection user to define | Same absence as above |
 
@@ -4454,7 +4467,6 @@ Because no persistence tier exists, the five stores are treated below as if they
 | `shipments` | `src/server.js` line 6 | `SHP-<shipments.size + 1>` | Process lifetime |
 
 Two consequences follow directly from this table and recur through §6.2.2 to §6.2.5. First, every entity's durability boundary is a process boundary: a restart constructs the collections empty, so the effective recovery point is the entire dataset. Second, the two services share no data tier and no identifier space — product records are keyed by generated UUIDs, inventory records by caller SKUs — so no record in either service names a record in the other, and no join between them is expressible.
-
 
 ### 6.2.2 Schema Design
 
@@ -4584,7 +4596,6 @@ Three properties of this constraint set follow from the code rather than from an
 
 `inventory` is consequently the only entity in the system with a working save-and-restore path, and even that path is manual: there is no dump command, scheduled export or import route, and no file is written anywhere. Backup architecture is absent in every sense — no snapshot, no write-ahead or journal, no point-in-time recovery, no object-store client, no retention of prior record versions. Because record updates are in-place assignments to heap objects (`app/main.py` line 59; `src/server.js` lines 31, 48, 49), the previous value of a stock level or a shipment status does not survive the write that replaces it.
 
-
 ### 6.2.3 Data Management
 
 Data management in this system is the management of process memory. Records are created through HTTP handlers, read through the same objects, and destroyed when the process ends. There is no migration tool, no schema version, no archive tier and no cache; this sub-section records each of those positions with evidence, and the one retrieval mechanism that does exist in full.
@@ -4603,7 +4614,7 @@ No migration procedure exists in any form. The checkout has no migration directo
 | Data backfill | Not expressible — there is no route that rewrites an existing record's shape | 13 operations, all `GET`/`POST`; no `PUT`, `PATCH` or `DELETE` |
 | Seed data | None — no fixture, no bootstrap insert, no `__main__` block | Full-checkout search for seed and fixture artifacts |
 
-The effect of a shape change is therefore truncate-and-redeclare rather than migrate. Restarting either service re-executes the store constructors at `app/main.py` line 6 and `src/server.js` lines 5–6, so the process begins in the new shape with zero records: there is no data to carry forward and no code that could carry it. The only programmatic clearing of a store anywhere in the checkout is the test fixture at `services/customer-orders-api/tests/test_routes.py` lines 7–9, which calls `users.clear()`, `products.clear()` and `orders.clear()` before each test. Section 4.1 records the deployment-time corollary: because the tests import the same module-level singletons the API mutates, the clearing call is what keeps one test's writes out of the next.
+The effect of a shape change is therefore truncate-and-redeclare rather than migrate. Restarting either service re-executes the store constructors at `app/main.py` line 6 and `src/server.js` lines 5–6, so the process begins in the new shape with zero records: there is no data to carry forward and no code that could carry it. The only programmatic clearing of a store anywhere in the checkout is the test fixture at `services/customer-orders-api/tests/test_routes.py` lines 7–9, which calls `users.clear()`, `products.clear()` and `orders.clear()` before each test. Section 4.1 records the deployment-time corollary: because the tests import the same module-level singletons the API mutates, the clearing call is what keeps one test's writes out of the next. The Node side has no equivalent clearing call and needs none: the journey test's stores belong to the child process it spawns and are discarded with it.
 
 #### 6.2.3.2 Versioning Strategy
 
@@ -4614,7 +4625,7 @@ No record carries a version, and no service exposes the shape it expects. There 
 | Artifact | What it actually identifies | Evidence |
 | --- | --- | --- |
 | `"version": "1.0.0"` | The warehouse npm package's metadata; never read at runtime and never returned by any route | `services/warehouse-catalogue-api/package.json` line 3 |
-| Submodule gitlink (`04259f8`, `f9f72d1`) | The only version identity the system enforces — a commit pin per service | `.gitmodules` lines 1–6; `git ls-tree HEAD services/` |
+| Submodule gitlink (`04259f8`, `5f61e29`) | The only version identity the system enforces — a commit pin per service, with four warehouse commits and one customer commit behind the two pins | `.gitmodules` lines 1–6; `git ls-tree HEAD services/` |
 | `GET /health` response | A constant that names no version, build or record shape | `app/main.py` lines 21–23; `src/server.js` line 8 |
 | OpenAPI document | Describes the current request and response shapes of the running instance; it is generated at request time and carries no compatibility statement | FastAPI default mount at `app/main.py` line 5 (no `openapi_url` override) |
 
@@ -4622,7 +4633,7 @@ A client therefore cannot discover which record shape a running instance expects
 
 #### 6.2.3.3 Archival Policies
 
-No archival policy exists, and the API surface makes one impossible to implement without new routes. Records persist in memory from creation to process exit; there is no TTL, no sweeper, no timer of any kind (no `setInterval`, `setTimeout` or scheduler in either source tree), no archive table, no cold-storage client, and no `DELETE` route among the 13 operations. Once written, a record can leave a store only when the process terminates.
+No archival policy exists, and the API surface makes one impossible to implement without new routes. Records persist in memory from creation to process exit; there is no TTL, no sweeper, no timer of any kind in either service source file (no `setInterval`, `setTimeout` or scheduler), no archive table, no cold-storage client, and no `DELETE` route among the 13 operations. Once written, a record can leave a store only when the process terminates. The only timers anywhere in the checkout belong to the journey harness, which sleeps between readiness attempts and schedules its teardown escalation (`test/e2e/shipment-flow.test.js` lines 104, 119).
 
 Two consequences follow. Resident memory grows monotonically with the number of created records for the life of the process, because nothing evicts them (§5.4.5). And the single lifecycle transition the system models does not archive: dispatching a shipment flips `status` in place (`src/server.js` line 48) and retains the record, so dispatched shipments accumulate alongside created ones and remain enumerable only through `GET /inventory`'s sibling read path for shipments, which is point-read only (`GET /shipments/:id`, lines 38–42).
 
@@ -4672,7 +4683,6 @@ There is no caching layer, and none is needed to protect anything, because the i
 | Invalidation or eviction policy | Not applicable — there is no cached copy, and no route deletes or replaces a record | §6.2.3.3 |
 
 The practical consequence is the inverse of a normal caching trade-off. Every read pays the full cost of traversal and serialisation of the live collection, and no read is ever served from a stale copy; a cache would add nothing but a duplicate of objects that are already in memory. Adding one would first require a change signal, and none exists: there is no timestamp, version or revision field on any record (§6.2.2.2) that a cache could key invalidation on.
-
 
 ### 6.2.4 Compliance Considerations
 
@@ -4742,7 +4752,6 @@ There is no data-tier access control to configure, because there is no database 
 
 The data-handling consequence is that every store is both readable and writable by any caller that can reach the port. Specifically: `GET /products` and `GET /inventory` expose every record of their entity to an unauthenticated caller; `GET /orders/{order_id}` returns an order with no ownership check (`app/main.py` lines 69–73), so any caller holding an identifier can read any order — and the only reason that is not full order enumeration is that no listing route for orders exists; and every write route, including stock decrement (`app/main.py` line 59) and shipment dispatch (`src/server.js` lines 44–51), can be invoked anonymously. Section 5.4.4 reaches the same conclusion from the cross-cutting view.
 
-
 ### 6.2.5 Performance Optimization
 
 The performance profile of this data layer is fixed by one fact: every request is served from heap memory with no I/O, no query planner and no network hop. That makes the hot path fast and the ceiling structural — the things that usually make a database slow (index scans, joins, round trips, buffer pools) do not exist here, and the things that usually make it scale (indexes, pagination, caching, pooling, batching) do not exist either.
@@ -4801,7 +4810,6 @@ No batch processing exists. Every one of the 13 routes accepts or returns a sing
 | Transaction batching | Absent — each request performs at most one insert plus one in-place update, with no batching across requests | `app/main.py` lines 59–61; `src/server.js` lines 31–34 |
 
 The operational consequence is that volume costs round trips one for one: rebuilding a catalogue of *n* products after a restart takes *n* `POST /products` calls, and re-seeding inventory after a loss takes *n* `POST /inventory` calls — the one re-seed path that can restore original identifiers (§6.2.2.4). The only multi-record work the system performs is the serialisation of an entire collection on the two list endpoints, which is a read-side side effect rather than a batch facility.
-
 
 ### 6.2.6 Required Diagrams
 
@@ -4893,7 +4901,6 @@ flowchart LR
 
 A partitioning diagram is deliberately omitted: the stores are single flat collections with no shard key, range, list or hash partition and no tenant dimension (§6.2.2.4), so any such drawing would depict a mechanism the system does not have. Read together, the three figures state the section's conclusion — a data model that is complete enough to serve the API and entirely resident in memory, with no index beyond each entity's key, no second copy, no history of any change, and no path from a running process back to the state it lost.
 
-
 ### 6.2.7 References
 
 - `README.md` (repository root) — established that the checkout is an intentionally metadata-only aggregate of two child services with no application source or tests of its own, so the data tier belongs entirely to the children.
@@ -4905,16 +4912,16 @@ A partitioning diagram is deliberately omitted: the stores are single flat colle
 - `services/customer-orders-api/requirements.txt` — established the four exact pins (lines 1–4) and, by their absence, that no database driver, ORM, migration tool, cache client or hashing library is available to the service.
 - `services/customer-orders-api/README.md` — established the documented run command and loopback bind `127.0.0.1:8000` with no `--workers` (line 7), which fixes the single-process, single-copy data position.
 - `services/customer-orders-api/tests/test_routes.py` — established the only programmatic deletion of stored records anywhere in the checkout (`users.clear()`, `products.clear()`, `orders.clear()`, lines 7–9) and the reliance on the shared module-level singletons that makes it necessary.
-- `services/warehouse-catalogue-api/` — established the Node service's full surface: one application directory, one test module, one manifest and a README, with no configuration, migration or schema directory.
+- `services/warehouse-catalogue-api/` — established the Node service's full surface: one application directory, two test files (one under `test/e2e/`), one manifest and a README, with no configuration, migration or schema directory.
 - `services/warehouse-catalogue-api/src/server.js` — the primary evidence for the warehouse schema: the two module-level `Map`s (lines 5–6), the inventory record with its `reorderLevel` default (lines 11–17), the duplicate-SKU guard (line 15), the unpaginated inventory read (line 21), the creation-time SKU lookup (lines 25–26), the in-place quantity decrement (line 31), the size-derived `SHP-<n>` identifier (line 32), the shipment record fields (line 33), the one-way dispatch transition and carrier default (lines 47–49), and the absence of any delete or update route.
 - `services/warehouse-catalogue-api/src/index.js` — established the single `app.listen` call (line 3), the all-interface bind, and that `process.env.PORT` (line 2) is the only environment value the system reads, so no data-source address or `NODE_ENV` is configured.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — established that the warehouse stores can be exercised only from inside the process that owns them: the journey spawns that process, and its writes to `inventory` and `shipments` disappear with the child, which is the strongest available demonstration that the store lifetime is the process lifetime.
 - `services/warehouse-catalogue-api/package.json` — established the single runtime dependency Express 4.21.2 (line 6), the empty `devDependencies`, the package `version` that is never read at runtime (line 3), and the absence of a lockfile, `engines` field and any data, cache or pooling library.
-- Parent tree metadata (`git ls-tree HEAD services/`, `git submodule status`, `git log --all --name-only` in each child) — established the commit pins `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1`, the single-commit history of each child, and that no path matching `sql`, `db`, `migrat`, `schema`, `cache` or `backup` has ever existed on any branch.
-- Full-checkout artifact sweep and text search over all 13 tracked files — established that no `*.sql` file, ORM mapping, schema file, migration directory, seed script, `Dockerfile`, compose file, IaC module, CI pipeline or lockfile exists, and that no datastore, ORM, cache, pool, backup, replica, retention or audit term occurs in any file; the only matches for any data-adjacent term were `commit` in prose (`README.md` line 9) and `process.env.PORT` (`src/index.js` line 2).
+- Parent tree metadata (`git ls-tree HEAD services/`, `git submodule status`, `git log --all --name-only` in each child) — established the commit pins `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9`, the single-commit history of the customer child against the four-commit history of the warehouse child (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`), and that no path matching `sql`, `db`, `migrat`, `schema`, `cache` or `backup` has ever existed on any branch of either.
+- Full-checkout artifact sweep and text search over all 14 tracked files — established that no `*.sql` file, ORM mapping, schema file, migration directory, seed script, `Dockerfile`, compose file, IaC module, CI pipeline or lockfile exists, and that no datastore, ORM, cache, pool, backup, replica, retention or audit term occurs in any file; the only matches for any data-adjacent term were `commit` in prose (`README.md` line 9) and `process.env.PORT` (`src/index.js` line 2).
 - Related sections of this specification — §3.5 states the same storage inventory from the technology-stack view, §6.1 establishes the single-replica invariant and the whole-dataset recovery point, and §5.4.6 records the disaster-recovery scenarios this section's durability tables elaborate.
 
 No web or third-party source was consulted for this section; every statement about framework behaviour (Pydantic validation responses, Express's default error handler, `express.json` body limits, FastAPI's default document mounts) follows from the pinned versions in the two manifests and the code paths reviewed above.
-
 
 ## 6.3 Integration Architecture
 
@@ -4929,7 +4936,7 @@ The determination is not academic. A client that integrates with this system mus
 | Question | Answer recorded by the repository | Evidence |
 | --- | --- | --- |
 | Does the system expose a contract to external parties? | Yes — 13 operations over HTTP/JSON across two listeners | `app/main.py` lines 21–73; `src/server.js` lines 8–51 |
-| Does it consume external systems at runtime? | No — the only outbound call in the checkout is a test probing its own `/health` | `test/routes.test.js` line 11; closed import graphs at `main.py` lines 1–3 and `server.js` line 1 |
+| Does it consume external systems at runtime? | No — every outbound call in the checkout belongs to the warehouse test suite and addresses the warehouse service itself: the `/health` probe on an in-process listener and the journey's five requests plus readiness polls | `test/routes.test.js` line 11; `test/e2e/shipment-flow.test.js`; closed import graphs at `main.py` lines 1–3 and `server.js` line 1 |
 | Do the two services integrate with each other? | No — no edge, no shared identifier space, no shared store | §5.1.4, §6.1.2.2; product UUIDs at `main.py` line 42 versus caller-supplied SKUs at `server.js` line 17 |
 | Is there an integration fabric (bus, gateway, queue)? | No — absent from both manifests and every source file | `requirements.txt` lines 1–4; `package.json` line 6; §6.3.3, §6.3.4.3 |
 
@@ -4944,7 +4951,7 @@ Because the system is a **leaf producer** — it accepts requests and returns JS
 | Swagger UI / ReDoc / schema tooling | Customer Orders API — framework-mounted documentation routes | 3 (`/docs`, `/redoc`, `/openapi.json`) | Inbound, unauthenticated, read-only |
 | Operator, CI host, or any developer machine | PyPI, npm registry, GitHub child repositories | Install and checkout, not runtime | Build-time pull |
 
-Three properties of that inventory govern every later sub-section. **First**, both services are single-process and stateless-at-rest: a client's integration is with one process's heap, so the identity of a deployment is the identity of its state (§6.1.3.5). **Second**, the two listeners are addressed inconsistently — the customer service's address is a documented constant bound to loopback (`services/customer-orders-api/README.md` line 7), while the warehouse service resolves `process.env.PORT || 3000` at boot and binds every interface (`src/index.js` lines 2–3); only the latter is reachable from another host without changing its invocation. **Third**, the parent repository contributes no runtime component: it holds two gitlink pins (`04259f8` and `f9f72d1`) and a scan contract, so it is a delivery mechanism, never a hop.
+Three properties of that inventory govern every later sub-section. **First**, both services are single-process and stateless-at-rest: a client's integration is with one process's heap, so the identity of a deployment is the identity of its state (§6.1.3.5). **Second**, the two listeners are addressed inconsistently — the customer service's address is a documented constant bound to loopback (`services/customer-orders-api/README.md` line 7), while the warehouse service resolves `process.env.PORT || 3000` at boot and binds every interface (`src/index.js` lines 2–3); only the latter is reachable from another host without changing its invocation. **Third**, the parent repository contributes no runtime component: it holds two gitlink pins (`04259f8` and `5f61e29`) and a scan contract, so it is a delivery mechanism, never a hop.
 
 #### 6.3.1.3 Integration Concerns at a Glance
 
@@ -4971,7 +4978,6 @@ Two hard constraints follow from the code and apply to any client, adapter or ga
 
 - **One writer per service.** Each process owns its entire dataset in memory (`main.py` line 6; `server.js` lines 5–6). A second replica of either service starts empty, so any fronting component that distributes requests across replicas returns contradictory answers about stock, orders, inventory and shipments (§6.1.3.1).
 - **No reconciliation path between the services.** Both reserve stock for the same conceptual goods in different stores under different keys — product UUIDs in the customer service, SKUs in the warehouse service — and no record in either service names a record in the other (`main.py` line 42; `server.js` lines 17, 33). An integration that needs the two views to agree must introduce the mapping itself; the repository provides none.
-
 
 ### 6.3.2 API Design
 
@@ -5075,7 +5081,7 @@ No rate limiting exists. Neither manifest declares a limiter package, no handler
 | Request-rate limit or token bucket | No | Unlimited requests per client per unit time |
 | Concurrency limit or queue depth | No — uvicorn runs its default single worker with no `--limit-concurrency`; the Node event loop is the only bound | Saturation degrades latency, never refuses work |
 | Request body cap | Node only — `express.json()` 100 kb default, 413 before the handler | Caps single-message size, not message count |
-| Request or response timeout | No — no timeout option in either entry path | A slow client holds a connection until the runtime closes it |
+| Request or response timeout | No in product code — no timeout option in either entry path | A slow client holds a connection until the runtime closes it |
 | Response caching or conditional GET | No `ETag`, `Last-Modified`, `Cache-Control` or 304 path | Every poll transfers a full body |
 | Backpressure signal to clients | No 429, no 503, no queue | Clients receive no instruction to slow down |
 
@@ -5093,10 +5099,10 @@ The API is unversioned on the wire. No path carries a version segment (`/product
 | Header or media-type negotiation | Absent — no `Accept` parsing, no vendor media types | no header read in either source tree |
 | Declared service version | Warehouse only — `"version": "1.0.0"` in a `private` package that is never published | `package.json` lines 3–4 |
 | Declared API version in documentation | Customer only — generated schema carries FastAPI's default version because `main.py` line 5 sets `title` alone | `app/main.py` line 5 |
-| Enforced release identity | The parent's gitlink pin per service: `04259f8…` and `f9f72d1…` | `git ls-tree HEAD services/` |
+| Enforced release identity | The parent's gitlink pin per service: `04259f8…` and `5f61e29…` | `git ls-tree HEAD services/` |
 | Deprecation or compatibility signalling | Absent | no such header or route |
 
-**The commit pin is the version.** Because the parent records each child at an exact commit (§5.1), a deployment of this system is identified by a git object hash, not by a string a client can negotiate. That has three integration consequences. First, a breaking change cannot be offered alongside the previous contract: there is no way to serve two shapes of `/orders` from one process, and no version switch to route between them. Second, a client cannot detect a breaking change at runtime — extra request fields are silently ignored (Pydantic's default, and the Node destructuring at `src/server.js` lines 11 and 24) and removed response fields simply disappear from the JSON. Third, because the customer service declares no version artefact of its own (no `pyproject.toml`, no `__version__`, no version argument to `FastAPI`), the schema's version field reports a framework default rather than the code's identity.
+**The commit pin is the version.** Because the parent records each child at an exact commit (§5.1), a deployment of this system is identified by a git object hash, not by a string a client can negotiate. That has three integration consequences. First, a breaking change cannot be offered alongside the previous contract: there is no way to serve two shapes of `/orders` from one process, and no version switch to route between them. Second, a client cannot detect a breaking change at runtime — extra request fields are silently ignored (Pydantic's default, and the Node destructuring at `src/server.js` lines 11 and 24) and removed response fields simply disappear from the JSON. Third, because the customer service declares no version artefact of its own (no `pyproject.toml`, no `__version__`, no version argument to `FastAPI`), the schema's version field reports a framework default rather than the code's identity. The warehouse child has already moved from its fixture commit through three further commits without any wire-level signal changing, which is the practical demonstration of this position: the pin moved, the contract's identity string did not.
 
 **Derived guidance for clients.** Pin the contract by recording the child commit alongside the client build, treat any change of pin as a potentially breaking change to every consumed field, and add fields defensively on the request side since the servers ignore unknown keys.
 
@@ -5111,15 +5117,14 @@ Documentation is generated automatically on one service and absent on the other,
 | Request contract coverage | Complete for the 4 `POST` bodies, derived from `RegisterRequest`, `ProductRequest`, `OrderRequest` (lines 8–19) | None machine-readable; fields are knowable only by reading the destructuring at lines 11, 24 and 49 |
 | Response contract coverage | Success bodies undocumented — no `response_model` on any route, so responses appear untyped | None; response shapes exist only in the handler bodies |
 | Error contract coverage | 422 is documented automatically; 401, 404 and 409 are declared nowhere | None; the `{error}` envelope is not described |
-| Operation metadata | Title only (`"Customer Orders API"`); no `summary`, `description`, `tags`, `examples` or custom `operationId` | None; the only comments in the package are two lines in `test/routes.test.js` |
+| Operation metadata | Title only (`"Customer Orders API"`); no `summary`, `description`, `tags`, `examples` or custom `operationId` | None in the product files. The package's in-code documentation is the two comment lines in `test/routes.test.js` plus the heavily commented harness in `test/e2e/shipment-flow.test.js`; neither is generated into any schema |
 | Security documentation | No scheme to document, since no security dependency is declared | Not applicable |
 
 **What the generated schema does and does not capture.** The schema is derived purely from route decorators and models, so it is accurate about paths, methods, request field names and types, and the automatic 422 response — and silent about everything the handlers assert. A consumer reading `/openapi.json` learns that `POST /orders` accepts `{product_id, quantity}` but not that 404, 400 or 409 are possible outcomes, nor that `total` is returned rounded to two decimals with no currency. That gap makes the schema a reliable description of the *request* surface and an incomplete description of the *response* surface.
 
-**Documented intent lives in the READMEs, not in the schema.** Each child README records its run and test commands and closes with a `## Deliberate analysis gaps` section (line 12 in each) that is the only written statement of what the system does not guarantee: for the customer service, invalid login, duplicate registration, stock decrement and computed totals across the complete workflow; for the warehouse service, every journey except the health probe. For an integrator these two sections are the most informative documents in the repository, because they name the behaviours no test asserts.
+**Documented intent lives in the READMEs, not in the schema.** Each child README records its run and test commands and closes with a `## Deliberate analysis gaps` section (line 12 in each) that is the only written statement of what the system does not guarantee: for the customer service, invalid login, duplicate registration, stock decrement and computed totals across the complete workflow; for the warehouse service, the journeys its suite did not cover — a list that `test/e2e/shipment-flow.test.js` has since narrowed, leaving only the boundary and conflict cases genuinely open. For an integrator these two sections are still the most informative documents in the repository, because they are the only prose that speaks about what no test asserts.
 
 **Convention for new endpoints.** No lint, formatter, docstring or JSDoc convention is configured in either package, so the only enforceable standard is the pattern already in place: a decorator plus a Pydantic model and `HTTPException` on the Python side, an inline arrow handler with guard clauses returning `res.status(...).json({ error })` on the Node side, and a `/health` route left untouched by both.
-
 
 ### 6.3.3 Message Processing
 
@@ -5212,7 +5217,7 @@ Two different strategies are implemented, and the difference is visible to a cli
 
 **Customer service sequence.** Pydantic binds the body to `RegisterRequest`, `ProductRequest` or `OrderRequest` and terminates with a 422 carrying FastAPI's validation array before any handler code executes (`main.py` lines 8–19). A bound handler then evaluates guard clauses in source order and raises `HTTPException`, which FastAPI serialises as `{"detail": "<message>"}` — 409 duplicate e-mail (`line 28`), 401 invalid credentials (`line 37`), 404 unknown product (`line 54`), 400 non-positive quantity (`line 56`), 409 insufficient stock (`line 58`), 404 unknown order (`line 72`). No exception handler is registered, so an exception raised outside those guards reaches the framework fallback rather than the `detail` envelope.
 
-**Warehouse service sequence.** `express.json()` parses the body; the handler destructures it and returns early with `res.status(n).json({ error })` on each guard (`server.js` lines 12–15, 26–30, 40, 46–47). No schema layer exists, so a field of the wrong type is accepted until a guard happens to inspect it — `reorderLevel` is never inspected (`line 11`), and `destination` is stored unvalidated (`line 33`). Nothing in the package registers an error middleware, and the only `try` in the checkout is the test's `finally` guard (`test/routes.test.js` line 10), so a thrown error — including the destructuring of an unparsed `req.body` at lines 11, 24 and 49 — falls through to Express's default handler.
+**Warehouse service sequence.** `express.json()` parses the body; the handler destructures it and returns early with `res.status(n).json({ error })` on each guard (`server.js` lines 12–15, 26–30, 40, 46–47). No schema layer exists, so a field of the wrong type is accepted until a guard happens to inspect it — `reorderLevel` is never inspected (`line 11`), and `destination` is stored unvalidated (`line 33`). Nothing in the package registers an error middleware: no product file contains a `try`, and the only `try`/`catch` blocks in the checkout belong to the tests — the `finally` guard around the health probe (`test/routes.test.js` line 10), the readiness attempt's catch in the spawn harness (`test/e2e/shipment-flow.test.js` lines 82–103) and each request's step-named catch (lines 145–221). A thrown error in a handler — including the destructuring of an unparsed `req.body` at lines 11, 24 and 49 — therefore falls through to Express's default handler.
 
 | Status | Origin and body | Trigger examples | Evidence |
 | --- | --- | --- | --- |
@@ -5223,7 +5228,7 @@ Two different strategies are implemented, and the difference is visible to a cli
 | 409 | Both services, JSON envelope per stack | duplicate e-mail, insufficient stock, duplicate SKU, insufficient inventory, re-dispatch | `main.py` 28, 58; `server.js` 15, 30, 47 |
 | 413 | Node only, Express error-handler HTML | request body above 100 kb | `server.js` line 3 (framework default) |
 | 422 | Python only, FastAPI validation array | missing or mistyped field in a `POST` body | `main.py` 8–19 (framework default) |
-| 500 | Both, framework fallback — neither stack has a handler | any exception not covered by a guard | no `try`/`catch` in either service |
+| 500 | Both, framework fallback — neither stack has a handler | any exception not covered by a guard | no `try`/`catch` in either service file |
 
 **Two unprotected multi-statement writes.** Both services decrement stock and then create a record as separate statements, with no transaction, lock or compensating route between them: `main.py` decrements at line 59 and writes the order at line 61; `server.js` decrements at line 31 and stores the shipment at line 34. An interruption, an exception, or a concurrent request in the Python service's thread pool can therefore leave stock consumed with no order or shipment to account for it.
 
@@ -5247,14 +5252,13 @@ Two different strategies are implemented, and the difference is visible to a cli
 
 **Client guidance derived from the above.** Parse errors by `Content-Type` before decoding, because application failures arrive as JSON while Node's 400, 413 and 404 can arrive as HTML. Treat 4xx as terminal except for the two duplicate-guarded creates, retry only 5xx and connection failures, and never blind-retry `POST /orders` or `POST /shipments`. For a multi-request workflow, retain every identifier the service returns — orders and shipments cannot be rediscovered by listing — and reconcile stock out of band if any write in the sequence fails. The system emits no correlation identifier, so a failed exchange can be tied to a record only by the values the client sent.
 
-
 ### 6.3.4 External Systems
 
 No third-party system, legacy system or gateway participates in a request at runtime. Everything external to the two processes is reached at **build and install time only**: a package registry that supplies dependencies and a Git remote that supplies source. The four sub-sections below specify each of those relationships, then inventory every external dependency the checkout declares or transitively pulls.
 
 #### 6.3.4.1 Third-Party Integration Patterns
 
-Neither service makes an outbound network call in production code. The only outbound call in the checkout is the warehouse test probing its own health route over an ephemeral port (`test/routes.test.js` line 11), and `httpx` — the one HTTP client in either manifest — is imported nowhere in application source; it is the transport beneath `fastapi.testclient` at `tests/test_routes.py` line 1.
+Neither service makes an outbound network call in production code. The only outbound calls in the checkout are the warehouse suite's self-addressed ones — a health probe against its own in-process listener (`test/routes.test.js` line 11) and, in `test/e2e/shipment-flow.test.js`, the readiness polls plus five journey requests it issues to the child process it spawns — and `httpx`, the one HTTP client in either manifest, is imported nowhere in application source; it is the transport beneath `fastapi.testclient` at `tests/test_routes.py` line 1.
 
 | Integration pattern | Status | Evidence |
 | --- | --- | --- |
@@ -5292,7 +5296,7 @@ No gateway, ingress, reverse proxy, upstream block, route table, virtual host or
 | Authentication offload | Absent — and not achievable without a token the services could verify (§6.3.2.2) | Anonymous access to every operation |
 | Rate limiting or quota | Absent — no limiter in code and no proxy layer | Unbounded request rate (§6.3.2.4) |
 | Request-size policy | Node only, from `express.json()`'s 100 kb default | Oversized bodies rejected by the service, not the edge; Python has no cap |
-| Health-gated routing | Route exists, consumer does not — `/health` on both services is read by nothing inside the system | A gateway would be the first consumer of the only liveness signal available |
+| Health-gated routing | Route exists, consumer does not — `/health` on both services is read by nothing inside the system | A gateway would be the first consumer of the only liveness signal available; the journey test's readiness poll is the sole reader today |
 | Error translation | Absent — the two envelope formats pass through untouched | A gateway that unifies errors must map `detail` and `error` itself |
 | Retry and timeout policy | Absent | No bounded call anywhere |
 
@@ -5362,7 +5366,7 @@ Every external dependency the checkout declares is listed below, followed by the
 | --- | --- | --- |
 | Starlette, Pydantic v2, AnyIO, Click, h11 and the rest of FastAPI's and uvicorn's trees | pip, at `pip install -r requirements.txt` | Request validation and error serialisation behaviour follows Pydantic and Starlette defaults, which the manifest cannot fully pin |
 | Express's own tree (body-parser, finalhandler, router and the remainder) | npm, at `npm install`, since no `package-lock.json` is committed | The 100 kb body cap and HTML error pages come from these packages, so their behaviour is inherited rather than declared |
-| `devDependencies` | — | Declared as an empty object; no test harness or linter is installed |
+| `devDependencies` | — | Declared as an empty object; no test harness or linter is installed, so both Node test files rely entirely on Node built-ins |
 
 **External services and remotes.**
 
@@ -5375,7 +5379,6 @@ Every external dependency the checkout declares is listed below, followed by the
 | Operator toolchain | `python3` and `pip`, `uvicorn` CLI, `pytest`, `node` (no `engines` field pins a version; the scanned environment ran v22.23.5), `npm`, `git` | Run, test, checkout |
 
 **Dependencies deliberately absent.** No database or ORM driver, caching client, message broker, identity provider, object store, CDN, mail or SMS relay, payment gateway, telemetry or APM agent appears in either manifest or either source tree. Each absence is the reason for a corresponding absence earlier in this section rather than an omission to be corrected: with no persistence client there is no shared store, with no broker there is no message processing, and with no identity client there is no federation of the login route.
-
 
 ### 6.3.5 Integration Diagrams
 
@@ -5604,7 +5607,6 @@ sequenceDiagram
 
 Read together, the six diagrams state the section's conclusion: two leaf services with complete inbound contracts, one valid instance each, no intermediary of any kind between a client and a store, and an issued token that nothing consumes. The absent layers are not configuration an operator can enable — each would require a component the repository does not contain, and the first of them, a shared store, is a precondition for the rest (§6.3.1.4).
 
-
 ### 6.3.6 References
 
 - `README.md` (repository root) — established that the checkout is an intentionally metadata-only aggregate, that the application code lives in two independent submodules, and that each child is analysed at the commit the parent pins.
@@ -5615,17 +5617,17 @@ Read together, the six diagrams state the section's conclusion: two leaf service
 - `services/customer-orders-api/requirements.txt` — established the four exact `==` pins (fastapi 0.115.6, uvicorn 0.34.0, pytest 8.3.4, httpx 0.28.1), the absence of any HTTP client, rate limiter, telemetry, queue or database dependency in application use, and the absence of a lockfile or hash list.
 - `services/customer-orders-api/README.md` — established the documented run command and the loopback bind `127.0.0.1:8000` (line 7), the `pytest -q` entry point, and the `## Deliberate analysis gaps` statement of untested behaviour (line 12).
 - `services/customer-orders-api/tests/test_routes.py` — established that `httpx` is used only through `fastapi.testclient` (line 1), that the suite opens no socket, and that state isolation depends entirely on `setup_function` clearing the shared stores (lines 6–9).
-- `services/warehouse-catalogue-api/` — established the Node service's full surface: one manifest, one README, two source files and one test module.
-- `services/warehouse-catalogue-api/src/server.js` — established `express.json()` as the only middleware (line 3), the two `Map` stores (lines 5–6), all six operations and their status codes (lines 8–51), the unvalidated `reorderLevel` and `destination` fields (lines 11, 33), the hand-written `{error}` envelope, the non-transactional decrement-then-insert write (lines 31–34), the `SHP-<n>` identifier derivation (line 32), the one-way dispatch transition and carrier default (lines 44–51), the `module.exports` at line 53, and the absence of any `try`/`catch` or error middleware.
+- `services/warehouse-catalogue-api/` — established the Node service's full surface: one manifest, one README, two source files and two test files.
+- `services/warehouse-catalogue-api/src/server.js` — established `express.json()` as the only middleware (line 3), the two `Map` stores (lines 5–6), all six operations and their status codes (lines 8–51), the unvalidated `reorderLevel` and `destination` fields (lines 11, 33), the hand-written `{error}` envelope, the non-transactional decrement-then-insert write (lines 31–34), the `SHP-<n>` identifier derivation (line 32), the one-way dispatch transition and carrier default (lines 44–51), the `module.exports` at line 53, and the absence of any `try`/`catch` or error middleware in product code.
 - `services/warehouse-catalogue-api/src/index.js` — established the only `app.listen` call, the `process.env.PORT || 3000` resolution (line 2) as the sole environment read in the checkout, the all-interface bind, and the single startup log line (line 3).
 - `services/warehouse-catalogue-api/package.json` — established the private package identity and version 1.0.0 (lines 3–4), the `start` script pointing at the non-listening `src/server.js` (line 5), `express` 4.21.2 as the sole runtime dependency (line 6), the empty `devDependencies` (line 7), and the absence of a lockfile, `engines`, `type`, `main` or any integration library.
-- `services/warehouse-catalogue-api/test/routes.test.js` — established the ephemeral-port `fetch` probe of the service's own `/health` (lines 7–17) as the only outbound HTTP call in the checkout, and the two comment lines that are the package's only in-code documentation.
-- `services/warehouse-catalogue-api/README.md` — established the documented `npm install` / `npm start` / `npm test` commands, the one-sentence functional description (line 3), and the `## Deliberate analysis gaps` statement (line 12).
-- Parent tree gitlinks (`git ls-tree HEAD services/`, `git submodule status`) — established the pinned child commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1` as the only version identity either service enforces, and parent HEAD `395c1ce`.
+- `services/warehouse-catalogue-api/test/routes.test.js` — established the ephemeral-port `fetch` probe of the service's own `/health` (lines 7–17), one of the two outbound HTTP call sites in the checkout, and the two comment lines that are the only in-code documentation in that file.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — established the other, richer call site: a reserved loopback port handed to a spawned `src/index.js`, a bounded readiness poll, five journey requests and a `SIGTERM`-to-`SIGKILL` teardown. It is also the package's most heavily documented file, and none of its comments reach any generated schema.
+- `services/warehouse-catalogue-api/README.md` — established the documented `npm install` / `npm start` / `npm test` commands, the one-sentence functional description (line 3), and the `## Deliberate analysis gaps` statement (line 12), whose journey item the e2e file has since outgrown.
+- Parent tree gitlinks (`git ls-tree HEAD services/`, `git submodule status`) — established the pinned child commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9` as the only version identity either service enforces, with one customer commit and four warehouse commits behind them, and parent HEAD `aa4d03b`.
 - Full-checkout text searches over `services/` for messaging, streaming, scheduling, gateway, legacy-protocol, identity-provider and third-party SaaS terms — returned no match in any source, manifest or document, establishing the absences recorded in §6.3.3 and §6.3.4 as properties of the whole checkout rather than of inspected files only.
 - Cross-referenced specification sections — §5.1 High-Level Architecture for boundary and integration-point statements, §6.1 Core Services Architecture for inter-service communication, scaling and resilience positions; both were used as consistency checks, and no fact in this section rests on them where the source files were available.
 - Web sources — none consulted. Every statement in this section derives from files in the checkout or from documented framework defaults of the pinned versions (FastAPI 0.115.6, Express 4.21.2), and the framework behaviours are labelled as defaults where the code does not itself assert them.
-
 
 ## 6.4 Security Architecture
 
@@ -5638,7 +5640,7 @@ What the evidence shows, and therefore what this section reports, is an **archit
 | Service | Credential surface | Personal data retained | Documented reachability |
 | --- | --- | --- | --- |
 | Customer Orders API (`04259f8`) | `POST /users` stores a password; `POST /login` compares it and returns a token | E-mail address as the `users` key; plaintext password (`main.py` line 30) | `127.0.0.1:8000`, loopback only (`services/customer-orders-api/README.md` line 7) |
-| Warehouse Catalogue API (`f9f72d1`) | None — no route accepts a credential | Shipment `destination`, unvalidated free text (`server.js` line 33) | Every interface, `process.env.PORT` or `3000` (`src/index.js` lines 2–3) |
+| Warehouse Catalogue API (`5f61e29`) | None — no route accepts a credential | Shipment `destination`, unvalidated free text (`server.js` line 33) | Every interface, `process.env.PORT` or `3000` (`src/index.js` lines 2–3) |
 
 **Trust boundaries, and what guards each.** Five boundaries separate code from something less trusted. Four of them are crossed with no control at all.
 
@@ -5648,14 +5650,13 @@ What the evidence shows, and therefore what this section reports, is an **archit
 | Client to warehouse listener | HTTP JSON requests that mutate stock and shipment state | None — anonymous access to all 6 operations | `src/server.js` lines 8–51; the only middleware is `express.json()` at line 3 |
 | Each process to its own store | Reads and writes of all five collections | None — same trust domain; handlers address the collections directly | `app/main.py` line 6; `src/server.js` lines 5–6 |
 | Repository to package supply chain | Four PyPI pins and one npm pin, resolved at install | Exact pins for direct dependencies only; no lockfile, no hash list, no scanning gate | `requirements.txt` lines 1–4; `package.json` line 6 |
-| Parent to child source | Two submodule checkouts | Commit pin only (`04259f8`, `f9f72d1`); HTTPS clone URLs | `.gitmodules` lines 1–6; `git submodule status` |
+| Parent to child source | Two submodule checkouts | Commit pin only (`04259f8`, `5f61e29`); HTTPS clone URLs | `.gitmodules` lines 1–6; `git submodule status` |
 
 **The controls that do exist are correctness controls, not security controls.** Fourteen guard clauses — catalogued as DP-01 to DP-14 in §5.4.3 — reject malformed payloads, duplicate keys, unknown references and insufficient stock (`app/main.py` lines 27, 36, 53–58, 71; `src/server.js` lines 12–15, 26–30, 40, 46–47). Every one of them inspects *the payload*. None inspects *the caller*. They bound what a request may contain, never who may send it, and an unauthenticated caller passes all fourteen.
 
 **A conflict between documented intent and delivered behaviour.** `services/customer-orders-api/README.md` line 3 describes the service as one "for registration, authentication, catalogue management and order fulfilment". The code implements registration and a single credential comparison that returns a token nothing consumes (§6.4.2.4). Both readings are recorded here: the README states the service's intended scope, and `app/main.py` states what it does. Any claim that a request to this system is authenticated would rest on the README and contradict the source.
 
 **Scope of this section.** The wire-level shape of the credential exchange and the per-route access rules are specified in §6.3.2.2 and §6.3.2.3, the cross-cutting security inventory is stated in §5.4.4, and the data-tier reachability position in §6.2.4.5. This section owns the security design itself: identity lifecycle, second factors, sessions, token internals, password policy, the authorization model and its enforcement points, audit logging, cryptographic protection and key custody, security zoning, and the control matrix that dispositions each control.
-
 
 ### 6.4.2 Authentication Framework
 
@@ -5738,7 +5739,6 @@ Two compensating behaviours are worth recording precisely. The login path does *
 
 **Derived hardening requirements** (not implemented; stated because a password policy is an expected part of this section). Remediating password handling needs, in this order: a hashing dependency added to `requirements.txt` (Argon2id or bcrypt) and applied at line 30; verification replaced with a hash comparison at line 36; the plaintext field renamed so no code path can read it as a password; and a minimum-length rule expressed as a `Field(min_length=…)` constraint on `RegisterRequest` or a validator. None of these is blocked by the data model — `users` values are free-form dictionaries — but each changes stored state, so existing in-memory records would be unreadable after a restart anyway, which for this system is not a migration problem because a restart already discards them (§6.2.3.1).
 
-
 ### 6.4.3 Authorization System
 
 No authorization system exists in either service: no role, permission, scope, ownership, tenant or policy construct appears in any file, and the request pipeline contains no point at which a caller's authority could be evaluated. The four sub-sections below record that position element by element; the fifth records the audit trail that would evidence it, which is also absent.
@@ -5820,7 +5820,6 @@ The gap is structural rather than a missing log statement, and three properties 
 
 **Derived requirement ordering.** An audit trail capable of answering "who changed this stock level" cannot be produced by adding a log call: there is no caller identity to attribute and no timestamp to order. The sequence is therefore (1) establish request identity (§6.4.2), (2) record an actor and timestamp on each record or emit an append-only event per mutation, (3) only then emit structured security events with outcome and source. Until step 1 exists, any logged line would record an anonymous peer address and a payload.
 
-
 ### 6.4.4 Data Protection
 
 Data protection in this system is limited to one field-omission rule. No encryption is applied in transit or at rest, no key material exists to manage, and no compliance control is declared or implemented. Each of those positions is recorded below with the evidence that establishes it.
@@ -5901,7 +5900,6 @@ No compliance control is declared in code, manifest or documentation, and the da
 | Breach detection and notification capability | Absent — no monitoring, alerting, anomaly signal or event log exists to detect one | no metrics, tracing or security event output |
 
 **Applicability of named regimes.** Paying-card controls are out of scope on the evidence: no card number, CVV, expiry or payment-instrument field exists on any record, and no payment gateway appears in either manifest — the only monetary value is a computed `total` (`main.py` line 65) with no currency code. Personal-data regimes apply in principle, because e-mail addresses, passwords and free-text destinations are personal data; they cannot currently be satisfied, since the system can neither selectively delete nor selectively export data and holds no record of who accessed what. The disposition for each regime, and the control matrix that supports it, is stated in §6.4.6.
-
 
 ### 6.4.5 Security Diagrams
 
@@ -5989,7 +5987,7 @@ flowchart TB
   subgraph Z2["Zone 2 — Build-time supply chain"]
     PYPI["PyPI registry<br/>4 exact pins, no hashes"]
     NPM["npm registry<br/>express 4.21.2, no lockfile"]
-    GITHUB["GitHub child repositories<br/>pins 04259f8 and f9f72d1"]
+    GITHUB["GitHub child repositories<br/>pins 04259f8 and 5f61e29"]
   end
   BROWSER -->|"plain HTTP, no credential"| LISTEN_C
   SCRIPT -->|"plain HTTP, no credential, any interface"| LISTEN_W
@@ -6012,7 +6010,6 @@ flowchart TB
 | Zone 2 supply chain | Trusted at install time | Exact pins for direct dependencies only; no lockfile, hash list or scanning gate | `requirements.txt`; `package.json` line 6 |
 
 Two qualifications keep the zone reading accurate. First, Zone 1a's isolation is a property of the documented invocation, not of the code: the same app is reachable on any interface if an operator supplies `--host 0.0.0.0`, because nothing in `main.py` constrains it. Second, browser-origin access to Zone 1b is restricted by browsers rather than by this system — with no CORS middleware on either service, a browser blocks cross-origin reads and the preflight for a JSON write, while any non-browser client on the network is unaffected. The distinction matters for threat assessment: the warehouse listener's all-interface bind is exploitable by any peer that can route to the port, not only by a browser.
-
 
 ### 6.4.6 Security Control Matrix and Compliance Requirements
 
@@ -6090,7 +6087,6 @@ No compliance regime is satisfied, and none is claimed: the checkout contains no
 
 **Overall compliance disposition.** No attestation, certification or contractual security commitment can be supported by this code as delivered. Two properties are worth stating fairly alongside that conclusion: no data is persisted, so a restart leaves no residual copy to breach or to retain beyond policy; and the password is omitted from every response. Both are incidental strengths, not controls, and neither survives the introduction of a persistence tier or the first added log statement. The omissions are coherent with the repository's stated framing — `README.md` line 3 declares the parent "intentionally metadata-only", and both child READMEs close with a `## Deliberate analysis gaps` section — so they are best read as the fixture's design scope rather than as defects. Any deployment that handles real credentials or real personal data must treat SEC-01 to SEC-22 as unmet requirements, in the order given in §6.4.6.2.
 
-
 ### 6.4.7 References
 
 - `README.md` (repository root) — established that the checkout is "intentionally metadata-only" (line 3), that the application code lives in two independent submodules (lines 5–7), and that each child is analysed at the commit pinned by the parent (line 9).
@@ -6102,11 +6098,11 @@ No compliance regime is satisfied, and none is claimed: the checkout contains no
 - `services/customer-orders-api/requirements.txt` — established the four exact pins (lines 1–4) and, by their absence, that no hashing, token, TLS, rate-limiting or secrets library is available to the service.
 - `services/customer-orders-api/README.md` — established the "authentication" scope claim (line 3), the documented loopback invocation `127.0.0.1:8000` with no TLS options (line 7), and the declared analysis gaps that leave invalid login and duplicate registration unasserted (line 12).
 - `services/customer-orders-api/tests/test_routes.py` — established that a two-character password `"pw"` satisfies the service (line 15) and that no test asserts a security behaviour beyond the 201 registration response.
-- `services/warehouse-catalogue-api/` — established the complete Node service surface: one manifest, one README, two source files and one test module, with no configuration or security artefact.
+- `services/warehouse-catalogue-api/` — established the complete Node service surface: one manifest, one README, two source files and two test files, with no configuration or security artefact.
 - `services/warehouse-catalogue-api/src/server.js` — established `express.json()` as the only middleware and therefore the only candidate enforcement slot (line 3), the two module-level `Map` stores (lines 5–6), six anonymously reachable routes (lines 8–51), the unvalidated `destination` field retained on every shipment (lines 24, 33), the in-place inventory decrement (line 31), the sequential `SHP-<n>` identifier that makes shipments enumerable (line 32), and the one-way dispatch mutation with no actor recorded (lines 44–51).
 - `services/warehouse-catalogue-api/src/index.js` — established the single `app.listen(process.env.PORT || 3000)` call with no host argument (lines 2–3), the all-interface bind that contrasts with the customer service's loopback, that `PORT` is the only environment variable read anywhere in the checkout, and the single startup log line (line 3).
 - `services/warehouse-catalogue-api/package.json` — established `express` 4.21.2 as the sole runtime dependency (line 6) and, with an empty `devDependencies` and no lockfile, that no security middleware, limiter, hashing or scanning tool is present.
-- `git submodule status` — established the analysed commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` (customer service) and `f9f72d1c37091f8845e3e3727515fa713ebe20b1` (warehouse service), which bound every claim in this section to a specific revision.
+- `git submodule status` — established the analysed commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` (customer service) and `5f61e29f6a058770f6af42fd25647f0066ac60f9` (warehouse service, its fourth commit), which bound every claim in this section to a specific revision; the warehouse child's three later commits changed no route, credential surface or stored field.
 - Full-tree text searches over every file, including JSON, TXT and Markdown, for authentication, authorization, cryptography, session, cookie, header, rate-limit, TLS, secret, vault, role, permission, audit and logging terms — returned a single hit (`authentication` in `services/customer-orders-api/README.md` line 3, plus `process.env.PORT`), establishing that the absences recorded here are properties of the whole checkout rather than of the inspected files only.
 - Full-tree artefact sweep for lockfiles, CI configuration, container assets, proxy configuration, `.env` files and IaC modules — returned no match, establishing that no external control layer surrounds either listener.
 - [web] FastAPI 0.115.6 `fastapi/applications.py` (https://raw.githubusercontent.com/fastapi/fastapi/0.115.6/fastapi/applications.py) — confirmed that `docs_url="/docs"`, `redoc_url="/redoc"` and `openapi_url="/openapi.json"` are registered by default when the constructor does not override them, supporting SEC-22.
@@ -6114,7 +6110,6 @@ No compliance regime is satisfied, and none is claimed: the checkout contains no
 - [web] Express 4.21.2 `lib/application.js` and Node.js `net` documentation (https://expressjs.com/en/4x/api/application.html, https://nodejs.org/docs/latest-v22.x/api/net.html) — confirmed that a host-less `app.listen(port)` binds the unspecified IPv6 address `::` and, being dual-stack, all interfaces, supporting the Zone 1b characterisation.
 - [web] uvicorn 0.34.0 `uvicorn/main.py`, `config.py` and `server.py` plus the HTTPS deployment guide (https://uvicorn.dev/deployment) — confirmed that `--ssl-keyfile` and `--ssl-certfile` default to `None` and that TLS is enabled only when a certificate pair is supplied, supporting the plaintext-transport finding for the customer service.
 - Cross-referenced specification sections — §5.4.3 for the DP-01 to DP-14 guard catalogue and error classes E1–E6; §5.4.4 for the cross-cutting authentication and authorization inventory; §6.2.4.3–§6.2.4.5 for privacy, audit and data-tier access positions; §6.2.2.4 and §6.2.3.1 for the no-persistence and no-migration facts; §6.3.2.2 and §6.3.2.3 for the wire-level credential and access contracts; §6.3.4.3 for the absent gateway; §2.5.3 for the unasserted requirement disposition. These were used as consistency checks; no fact in this section rests on them where the source files were available.
-
 
 ## 6.5 Monitoring and Observability
 
@@ -6142,7 +6137,7 @@ What the system delivers instead is a capability inventory of exactly three item
 | Process supervision with restart on exit | Run `uvicorn app.main:app --host 127.0.0.1 --port 8000` and `npm start` under a supervisor; the repository declares no restart policy, so supervision is entirely external | Process termination | A hung-but-listening process, and the data loss each restart causes |
 | Console capture | Retain each process's combined stdout/stderr to a durable target; on Python this yields uvicorn's per-request line, on Node the banner and any Express error stack | Request mix and status codes on the Python service; crash traces on Node | Anything on the Node request path — it is silent |
 | Startup verification | Confirm `Application startup complete.` / `Uvicorn running on http://127.0.0.1:8000` on Python and `warehouse API listening on <port>` on Node within a fixed window after launch | A failed deployment, a missing dependency, a port already in use | Degraded-but-running states |
-| Health assertion as a pre-deployment gate | `test_health_probe` (`tests/test_routes.py` lines 11–12) and the `node:test` health case (`test/routes.test.js` lines 7–16), which starts a real listener on an ephemeral port | A regression that removes or breaks the health route | Everything else; the Node suite asserts only this route |
+| Health assertion as a pre-deployment gate | `test_health_probe` (`tests/test_routes.py` lines 11–12), the `node:test` health case (`test/routes.test.js` lines 7–16), which starts a real listener on an ephemeral port, and — the stronger gate — the journey in `test/e2e/shipment-flow.test.js`, which asserts that a spawned process answers intake, reservation, dispatch, shipment read-back and inventory read-back | A regression that removes or breaks the health route, and any regression in the warehouse success path's five routes and their stored state | Everything else; no rejection path on either service is asserted, and the warehouse boundary and conflict cases are untested |
 
 **Why the escape clause is used, and where it stops applying.** The statement above reports what the repository supports; it is not a claim that these services are safe to run unobserved. Three structural properties make the delivered signals weak, and they are worth stating precisely because a reader may otherwise treat `GET /health` as an adequate indicator:
 
@@ -6151,9 +6146,6 @@ What the system delivers instead is a capability inventory of exactly three item
 - **The most valuable alert in this system guards data that is already gone.** Both datasets live in module-level containers (`main.py` line 6; `server.js` lines 5–6) and are lost on restart, with no export route for orders or shipments. A restart is simultaneously the most consequential operational event and the least observable, because it leaves no record behind.
 
 Detailed monitoring becomes applicable — and this determination lapses — the moment any of four conditions is met: a persistence tier is added, a second replica is deployed, an external consumer depends on either contract, or any availability or latency commitment is made. Each of those creates a state worth alerting on that the current signals cannot express.
-
-**Scope of this section.** The remaining sub-sections document all three required areas — monitoring infrastructure, observability patterns and incident response — in one consistent shape: what is delivered (in most cases nothing), the minimum practice that substitutes for it, and the instrumentation that would be required to leave the fixture boundary. Every row labelled *derived* is a requirement this section states, not a capability the repository contains; the distinction is marked in the text and repeated in the tables. The cross-cutting inventory of the same facts is stated in §5.4.1 and §5.4.2; this section owns the operational design, the metric and threshold definitions, and the response procedures.
-
 
 ### 6.5.2 Monitoring Infrastructure
 
@@ -6267,7 +6259,6 @@ The derived design that follows from what the system can observe is a single das
 
 Two constraints shape this design and are not negotiable in the pinned versions. Availability must be driven by external probing rather than by an in-process metric, because a wedged process cannot report on itself. And the business row cannot be satisfied by reading state alone: `GET /products` and `GET /inventory` expose their collections, but orders and shipments do not, so an order-volume panel requires either a new metric or a new listing route — a contract change, not a monitoring change.
 
-
 ### 6.5.3 Observability Patterns
 
 The observability patterns this section requires — health checks, performance metrics, business metrics, SLA monitoring and capacity tracking — are documented here against the two artefacts that actually produce evidence: the health routes and the request surface. Four of the five patterns have no implementation; the fifth, health checking, has an implementation whose limits are as important as its presence.
@@ -6283,7 +6274,7 @@ Both services expose one unauthenticated liveness route that returns a constant,
 | Version, uptime, build or commit in the body | Absent | Absent |
 | Readiness variant or deep check | Absent | Absent |
 | Response headers observed | `server: uvicorn`, `date`, `content-type: application/json` | `X-Powered-By: Express`, `ETag`, `Date`, `Keep-Alive: timeout=5` |
-| Asserted by a test | Yes — `tests/test_routes.py` lines 11–12, in-process `TestClient` | Yes — `test/routes.test.js` lines 7–16, real listener on an ephemeral port |
+| Asserted by a test | Yes — `tests/test_routes.py` lines 11–12, in-process `TestClient` | Yes — `test/routes.test.js` lines 7–16, real listener on an ephemeral port, and again as the readiness gate in `test/e2e/shipment-flow.test.js` lines 63–111 |
 
 Four properties govern how a probe must be configured, and each follows from the code rather than from convention.
 
@@ -6291,7 +6282,7 @@ Four properties govern how a probe must be configured, and each follows from the
 
 **Probe placement is constrained by bind addresses.** The customer service is documented on loopback, `uvicorn app.main:app --host 127.0.0.1 --port 8000` (`services/customer-orders-api/README.md` line 7), so a probe on another host cannot reach it; the probe must run in the same network namespace or the bind must change. The warehouse service calls `app.listen(port)` with no host argument (`src/index.js` line 3), which binds all interfaces, so its probe is reachable from anywhere — the inverse of the usual production arrangement.
 
-**A blocked probe is informative on both stacks.** The Python health handler is declared with `def`, so FastAPI dispatches it to a worker thread outside the event loop; when that bounded pool is saturated the probe is delayed, which surfaces pool exhaustion as a probe timeout. The Node service answers on its single event loop, so a blocked loop does not fail the probe with an error but starves it into a timeout.
+**A blocked probe is informative on both stacks.** The Python health handler is declared with `def`, so FastAPI dispatches it to a worker thread outside the event loop; when that bounded pool is saturated the probe is delayed, which surfaces pool exhaustion as a probe timeout. The Node service answers on its single event loop, so a blocked loop does not fail the probe with an error but starves it into a timeout. The journey test's readiness poll is the only probe in the checkout that behaves this way, and it does so within a 10 s budget rather than indefinitely.
 
 **No probe parameters exist in the repository.** No interval, timeout, failure threshold, success threshold, initial delay or restart policy is defined, because no orchestrator manifest exists. The derived values in §6.5.2.4 (30 s interval, three failures, 30 s startup window) are the minimum an operator must supply, and they belong with the supervisor that launches `npm start` or the uvicorn command.
 
@@ -6307,7 +6298,7 @@ No performance metric is collected, and no performance target exists to compare 
 | Concurrency, Python | One worker as documented (uvicorn's `--workers` default), synchronous handlers on a worker thread pool, no `--limit-concurrency` | None |
 | Concurrency, Node | Single event loop, each handler runs to completion, no per-request timeout configured in code | None |
 | Platform timeouts | Node 22 defaults apply because `app.listen` builds an `http.Server`: `requestTimeout` 300 000 ms, `headersTimeout` the lower of that and 60 000 ms, `keepAliveTimeout` 5 000 ms | Not surfaced as a metric |
-| Latency distribution | Never sampled, never recorded | None |
+| Latency distribution | Never sampled, never recorded. The only durations produced anywhere are the test runner's own per-test timings | None |
 
 The derived performance metric set is small and follows directly from the two shapes above: request duration as a histogram per templated route, in-flight requests as a gauge, and collection size as a gauge, because the two unbounded listings are the only endpoints whose cost grows with data. A target cannot be stated from the repository; §6.5.3.4 proposes one and marks it as derived.
 
@@ -6384,10 +6375,9 @@ No capacity metric, quota, limit or forecast exists. Capacity in this system is 
 
 Two operational consequences follow and belong to capacity planning rather than to monitoring. First, the capacity ceiling is invisible until it is hit: because no memory gauge and no record count exist, the first symptom of exhaustion is a crash, and the crash destroys the data whose growth caused it — the capacity event and the data-loss event are the same event. Second, the only capacity signal the domain itself defines is never evaluated; `reorderLevel` is the one place the code holds a threshold, and turning it into an alert requires a comparison, not new data.
 
-
 ### 6.5.4 Incident Response
 
-No incident-response capability exists in this repository. There is no alert, so nothing initiates a response; no channel, so nothing carries it; no on-call rotation, so nobody is named; no runbook, so no procedure is recorded; and no incident, post-mortem or action-item artefact anywhere in the tree or in the git history, which holds a single commit per repository. What follows documents each of the five required areas as delivered and states the procedure an operator would have to supply, marked as derived wherever no artefact implements it.
+No incident-response capability exists in this repository. There is no alert, so nothing initiates a response; no channel, so nothing carries it; no on-call rotation, so nobody is named; no runbook, so no procedure is recorded; and no incident, post-mortem or action-item artefact anywhere in the tree or in the git history, which holds a single commit in the customer child and four in the warehouse child. What follows documents each of the five required areas as delivered and states the procedure an operator would have to supply, marked as derived wherever no artefact implements it.
 
 One property of the checkout shapes every procedure below: the recovery action and the data-loss action are the same action. Both services hold all state in module-level containers (`app/main.py` line 6; `src/server.js` lines 5–6), so restarting a process — the universal first response to a failed probe — destroys every user, product, order, inventory item and shipment. There is no compensating action and no dump to recover from, which is why the runbooks in §6.5.4.3 order their steps around confirming data impact before restarting.
 
@@ -6399,7 +6389,7 @@ No alert routing exists: no notification channel, destination, severity mapping,
 | --- | --- | --- |
 | Paging or on-call service | No | No integration dependency, endpoint or credential in either manifest |
 | Chat or e-mail notification | No | No webhook URL, SMTP client or address anywhere in the tree |
-| Ticket creation | No | No tracker integration; repository history is one commit per repo |
+| Ticket creation | No | No tracker integration; repository history is one commit in the customer child and four in the warehouse child |
 | Human-visible console | Yes, by default | Each process writes to its own stdout; this is the only channel that exists |
 
 Because the only delivered channel is a console stream, the routing a deployment would need must be stated as a requirement. Each row below maps an alert class from §6.5.2.4 to a destination and an owner; the destination classes are derived and none is implemented.
@@ -6416,7 +6406,7 @@ The security row deserves its own note. `POST /login` has no rate limiter, no at
 
 #### 6.5.4.2 Escalation Procedures
 
-No escalation procedure is documented. No severity scale, response-time commitment, escalation ladder, notification timeout or hand-off rule appears in either README, and no ownership record exists to escalate along: neither manifest names a maintainer, no `CODEOWNERS` file exists, and git history provides a single commit per child repository (`04259f8`, `f9f72d1`) with no subsequent review or author trail to infer a rotation from.
+No escalation procedure is documented. No severity scale, response-time commitment, escalation ladder, notification timeout or hand-off rule appears in either README, and no ownership record exists to escalate along: neither manifest names a maintainer, no `CODEOWNERS` file exists, and git history provides a single customer commit (`04259f8`) against four warehouse commits headed at `5f61e29`, with no review or author trail to infer a rotation from.
 
 | Escalation level | Trigger | Derived response window | Derived authority |
 | --- | --- | --- | --- |
@@ -6437,17 +6427,17 @@ The table below is the derived minimum runbook index. Every first action is grou
 | --- | --- | --- | --- |
 | Probe failing, process absent | Check the supervisor's exit status and the last stderr lines; restart with the documented command (`uvicorn app.main:app --host 127.0.0.1 --port 8000` or `npm start`) | `GET /health` returns `{"status":"ok"}`; startup line observed within 30 s | Total: both stores were in memory only |
 | Startup fails immediately | Read stderr: `ModuleNotFoundError` means dependencies are not installed; `EADDRINUSE` means the port is held | Banner or startup lines appear | None — no process ran |
-| Node service will not start after a fresh clone | Run `npm install` first; `npm test` fails with `Cannot find module 'express'` because no lockfile or `node_modules` is committed | `npm test` reports one passing test | None |
+| Node service will not start after a fresh clone | Run `npm install` first; `npm test` fails with `Cannot find module 'express'` because no lockfile or `node_modules` is committed | `npm test` reports two passing tests | None |
 | Health green but data missing | Confirm store contents through `GET /products` and `GET /inventory`; do not restart — the data is already gone | Listings return `[]` | Nothing further is lost by inspection; a restart loses nothing more, it only resets |
 | Suspected credential guessing | Inspect the uvicorn stream for repeated `"POST /login HTTP/1.1" 401` lines | Rate visible in the text; no counter exists | Blocking at the network layer is the only available control |
 | Memory growth or degradation | Read the supervisor's memory figure; no in-service gauge exists | Host-level tooling only | Restarting to reclaim memory destroys all records |
-| Lost or wrong child source | `git submodule update --init` from the parent, then confirm `git -C services/<child> rev-parse HEAD` returns `04259f8…` or `f9f72d1…` | HEAD matches the gitlink | None; reproduces the code, not the data |
+| Lost or wrong child source | `git submodule update --init` from the parent, then confirm `git -C services/<child> rev-parse HEAD` returns `04259f8…` or `5f61e29…` | HEAD matches the gitlink | None; reproduces the code, not the data |
 
 The third row is the only runbook entry this checkout itself induces as a defect rather than an operator gap: `package.json` declares `express` but no lockfile is committed and `.gitignore` does not exclude a build directory, so a fresh clone cannot start until `npm install` runs, and the documented `npm test` command fails until then. The Python equivalent is visible in `requirements.txt` and fails with an explicit `ModuleNotFoundError` traceback.
 
 #### 6.5.4.4 Post-Mortem Processes
 
-No post-mortem process exists: no incident template, no review checklist, no timeline format, no action-item register and no blameless-review statement in any file. There is also no historical incident to learn from — each child repository holds exactly one commit, `Add customer orders API analysis fixture` and `Add warehouse catalogue API analysis fixture`, with no fix-up commits, reverts or hotfix branches.
+No post-mortem process exists: no incident template, no review checklist, no timeline format, no action-item register and no blameless-review statement in any file. There is also no historical incident to learn from. The customer child holds one commit (`Add customer orders API analysis fixture`), and the warehouse child holds four — its fixture commit, the addition of the end-to-end shipment test, a hardening pass on that test, and a correction to its header comment (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`). All four are ordinary development commits: neither history contains a revert, a fix-up for an outage or a hotfix branch.
 
 More consequentially, this system cannot produce the evidence a post-mortem requires. A credible timeline needs timestamps, and no record in either store carries one; needs request correlation, and no request identifier is emitted; needs the state before a change, and every mutation overwrites in place (`main.py` line 59; `server.js` lines 31, 48–49); and needs a durable log, and both processes write to a console the repository does not capture. On the Node service a post-mortem would have no request evidence at all, because the only line ever written is the startup banner.
 
@@ -6458,7 +6448,7 @@ More consequentially, this system cannot produce the evidence a post-mortem requ
 | State before and after | Prior values or an append-only event log | None; in-place mutation, no history |
 | Detection and response times | Alert timestamps and acknowledgements | No alert exists, so no detection time exists |
 | Root cause | Stack trace with request context | Express prints an unhandled stack to stderr; FastAPI's default handler returns 500 with no captured context |
-| Contributing factors | Change history | One commit per repository; no change log to correlate |
+| Contributing factors | Change history | One commit in the customer child, four in the warehouse child; no change log to correlate |
 
 The derived minimum is a five-field incident record produced manually and stored outside this repository: detection time, first human acknowledgement, timeline of actions with the restart and its data impact, root cause, and one action item with an owner. Until the instrumentation in §6.5.2.2 exists, every field is filled from memory and console scrollback — which is why the review's first action item should be the log pipeline rather than a code fix.
 
@@ -6479,7 +6469,6 @@ What the repository does provide is a precise, ordered list of work — the nine
 | O7 | Incident template and action-item register held outside this repository | §6.5.4.4, §6.5.4.2 | O2 for timeline evidence |
 
 Two facts about this roadmap should be stated so it is not over-read. First, none of it is blocked by the pinned framework versions: FastAPI 0.115.6, uvicorn 0.34.0 and Express 4.21.2 all support every insertion point named above. Second, O1 is the only item that requires no code change and delivers detection capability immediately, which makes it the correct first commitment; everything after it depends on a signal that does not yet exist.
-
 
 ### 6.5.5 Monitoring Diagrams
 
@@ -6611,10 +6600,9 @@ flowchart TB
 | 4 Saturation | Unavailable on both services | No memory, event-loop or queue introspection in product code |
 | 5 Business | Partially available from `GET /products` and `GET /inventory` | Orders and shipments have no listing route and no emitted event |
 
-
 ### 6.5.6 References
 
-**Correction to the launch command named in §6.5.1 and §6.5.4.3.** Both sub-sections cite `npm start` as the command a supervisor should run for the warehouse service. It is not: `package.json` line 5 defines `start` as `node src/server.js`, and `src/server.js` only builds and exports the app (`module.exports = app`, line 53) without ever calling `listen`, so the process exits immediately. Verified in this environment — `npm start` printed the npm banner and exited with status 0 and no listener, while `node src/index.js` printed `warehouse API listening on 3998` and stayed resident. The command a supervisor must run, and the command the startup-banner check in §6.5.4.3 depends on, is therefore `node src/index.js` (optionally with `PORT` set, per `src/index.js` lines 2–3), not `npm start`. Everything else in §6.5.1 and §6.5.4 stands: the health probe, the console-only signal path and the restart-equals-data-loss property are unaffected by which of the two commands is used.
+**Correction to the launch command named in §6.5.1 and §6.5.4.3.** Both sub-sections cite `npm start` as the command a supervisor should run for the warehouse service. It is not: `package.json` line 5 defines `start` as `node src/server.js`, and `src/server.js` only builds and exports the app (`module.exports = app`, line 53) without ever calling `listen`, so the process exits immediately. Verified in this environment — `npm start` printed the npm banner and exited with status 0 and no listener, while `node src/index.js` printed `warehouse API listening on 3998` and stayed resident. The command a supervisor must run, and the command the startup-banner check in §6.5.4.3 depends on, is therefore `node src/index.js` (optionally with `PORT` set, per `src/index.js` lines 2–3), not `npm start`. Everything else in §6.5.1 and §6.5.4 stands: the health probe, the console-only signal path and the restart-equals-data-loss property are unaffected by which of the two commands is used. The journey test reaches the same conclusion from the other direction: it spawns `src/index.js`, not `src/server.js`, because that is the file that listens.
 
 **Repository files and folders cited as evidence.**
 
@@ -6627,14 +6615,15 @@ flowchart TB
 - `services/customer-orders-api/requirements.txt` — established the four exact pins and, by their absence, that no metrics client, tracer, log shipper, alerting client or runtime-introspection library is available to the service.
 - `services/customer-orders-api/README.md` — established the documented loopback invocation `127.0.0.1:8000` (line 7), which constrains probe placement, and the declared analysis gaps (line 13) that leave most behaviours unasserted.
 - `services/customer-orders-api/tests/test_routes.py` — established the health assertion (lines 11–12) and that a probe test exists at all; the file name is also the single match for the telemetry keyword sweep.
-- `services/warehouse-catalogue-api/` — established the complete Node service surface: one manifest, one README, two source files and one test module, with no configuration or telemetry artefact.
+- `services/warehouse-catalogue-api/` — established the complete Node service surface: one manifest, one README, two source files and two test files, with no configuration or telemetry artefact.
 - `services/warehouse-catalogue-api/src/server.js` — established `express.json()` as the only middleware and therefore the only insertion slot (line 3), the two module-level `Map` stores (lines 5–6), the constant health handler (line 8), the `reorderLevel = 5` default and its storage on each item (lines 11, 16) as the only domain threshold in the checkout, the sequential `SHP-<n>` identifier (line 32), and the mutating routes whose outcomes define the business metric surface (lines 10–51).
 - `services/warehouse-catalogue-api/src/index.js` — established the single `app.listen(process.env.PORT || 3000)` call with no host argument (lines 2–3) and the one startup log statement (line 3), the only product-code log line in the entire checkout.
 - `services/warehouse-catalogue-api/package.json` — established `express` 4.21.2 as the sole runtime dependency with an empty `devDependencies` (lines 5–7) and the `start` script that names `src/server.js`, the launch-command defect corrected above.
-- `services/warehouse-catalogue-api/test/routes.test.js` — established that the health route is asserted through a real listener on an ephemeral port (lines 7–16), and that no other warehouse behaviour is tested.
-- `git ls-tree HEAD services`, `git rev-parse HEAD` (both children) and `git submodule status` — established the analysed commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1`, the single-commit history of each child (`Add customer orders API analysis fixture`, `Add warehouse catalogue API analysis fixture`) and the parent's single commit `395c1ce`, which is the basis for the post-mortem and improvement-tracking findings.
+- `services/warehouse-catalogue-api/test/routes.test.js` — established that the health route is asserted through a real listener on an ephemeral port (lines 7–16), and that the file asserts nothing else.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — established the remaining warehouse evidence: the readiness poll that is the only consumer of the liveness route inside the checkout, the five requests whose outcomes form the business signal for that service, and the `SIGTERM`-to-`SIGKILL` teardown that is the only shutdown path exercised anywhere.
+- `git ls-tree HEAD services`, `git rev-parse HEAD` (both children) and `git submodule status` — established the analysed commits `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9`, the single-commit customer history against the four-commit warehouse history (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`) and the parent's nine commits at HEAD `aa4d03b`, which is the basis for the post-mortem and improvement-tracking findings.
 - Full-tree text searches over every file for telemetry, logging, clock, resource-introspection, TODO/FIXME and incident-response terms, plus an artefact sweep for CI, container, IaC, lockfile and configuration files — returned the single `test_health_probe` hit and no artefacts, establishing that the absences recorded here are properties of the whole checkout rather than of the inspected files only.
-- Runtime verification in this environment — established the delivered behaviour rather than only the code path: `pytest -q` reports four passing tests and `npm test` one passing test after installing the pinned dependencies; `GET /health` returns `{"status":"ok"}` on both listeners; four HTTP requests to the Node service produce one stdout line; uvicorn 0.34.0 produces the four startup lines plus one access line per request quoted in §6.5.2.2; `npm start` exits without binding while `node src/index.js` binds and prints its banner.
+- Runtime verification in this environment — established the delivered behaviour rather than only the code path: `pytest -q` reports four passing tests and `npm test` reports two passing tests after installing the pinned dependencies (the journey completing in roughly 0.18 s inside a total of about 0.28 s); `GET /health` returns `{"status":"ok"}` on both listeners; four HTTP requests to the Node service produce one stdout line; uvicorn 0.34.0 produces the four startup lines plus one access line per request quoted in §6.5.2.2; `npm start` exits without binding while `node src/index.js` binds and prints its banner.
 
 **Web sources.**
 
@@ -6645,22 +6634,23 @@ flowchart TB
 - [web] Node.js v22 HTTP API — `server.requestTimeout`, `server.headersTimeout`, `server.keepAliveTimeout`, `server.keepAliveTimeoutBuffer` (https://nodejs.org/docs/latest-v22.x/api/http.html) — confirmed the platform timeout defaults of 300 000 ms, the minimum of `requestTimeout` and 60 000 ms, 5 000 ms and 1 000 ms respectively, supporting the performance and capacity rows that state no timeout is configured in code but a platform default applies.
 - Cross-referenced specification sections — §5.4.1 and §5.4.2 for the cross-cutting monitoring and logging inventory; §5.4.3 for guard clauses DP-01 to DP-14 and error classes E1 to E6; §5.4.5 for the absent performance targets and the RPO statement; §5.4.6 for the disaster-recovery scenarios; §5.3.2 and §6.3 for the absence of service-to-service communication; §6.4.2.4, §6.4.2.5, §6.4.3.5 and §6.4.6.2 for token handling, password policy, absent audit logging and the SEC control identifiers referenced in the improvement sequence. These were consistency checks; no fact in this section rests on them where the source files were available.
 
-
 ## 6.6 Testing Strategy
 
 ### 6.6.1 Testing Approach
 
-The checkout contains five automated tests in total: four in `services/customer-orders-api/tests/test_routes.py` and one in `services/warehouse-catalogue-api/test/routes.test.js`. They are the entire automated verification surface. Beyond route-level checks there is no test tier, no framework other than each language's default runner, and no pipeline that runs either suite.
+The checkout contains six automated tests in total: four in `services/customer-orders-api/tests/test_routes.py`, and two in the warehouse package — one health probe in `services/warehouse-catalogue-api/test/routes.test.js` and one shipment journey in `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js`. They are the entire automated verification surface. Beyond route-level checks there is a single process-level journey, no framework other than each language's default runner, and no pipeline that runs either suite.
 
-**Detailed Testing Strategy is not applicable for this system.** The parent repository is metadata-only by design — its `README.md` states it "contains no application source and no tests of its own", and its only other content is `.gitmodules` plus two submodule gitlinks. Both children are deliberately thin, in-memory demonstration APIs: neither has a database, an outbound service call, a message broker, an authentication mechanism, a container build or a deployment target. The integration, contract, end-to-end, load and environment tiers that a detailed strategy would govern therefore have no component to exercise, and no configuration in the checkout defines them. What does exist, and what the sub-sections below document in full, is the basic route-level unit approach in use, together with the precise gaps an adopter must close before either suite could support a release decision.
+**Detailed Testing Strategy is not applicable for this system.** The parent repository is metadata-only by design — its `README.md` states it "contains no application source and no tests of its own", and its only other content is `.gitmodules` plus two submodule gitlinks. Both children are deliberately thin, in-memory demonstration APIs: neither has a database, an outbound service call, a message broker, an authentication mechanism, a container build or a deployment target. The integration, contract, browser, load and environment tiers that a detailed strategy would govern therefore have no component to exercise, and no configuration in the checkout defines them. What does exist, and what the sub-sections below document in full, is the route-level unit approach in use plus one end-to-end journey confined to the warehouse package, together with the precise gaps an adopter must close before either suite could support a release decision.
 
 | Verification tier | State in this checkout | Evidence |
 | --- | --- | --- |
 | Route-level unit tests, Python | Present: 4 tests in one flat module | `tests/test_routes.py` lines 11–26 |
 | Route-level unit test, Node.js | Present: 1 test in one flat file | `test/routes.test.js` lines 7–17 |
-| Multi-process / service integration | Absent: no service calls another, no outbound client in product code | `services/` holds two unrelated siblings; `app/main.py` imports only FastAPI, Pydantic, `uuid`; `src/server.js` requires only Express |
+| Process-level journey, Node.js | Present: 1 journey that spawns the service as its own process and drives five routes over loopback | `test/e2e/shipment-flow.test.js` lines 134–235 |
+| Multi-process / service integration | Absent between the two services: no service calls another and no outbound client exists in product code. The only two processes that talk are a test and the service it spawned | `services/` holds two unrelated siblings; `app/main.py` imports only FastAPI, Pydantic, `uuid`; `src/server.js` requires only Express |
 | Database integration | Absent: the only stores are module-level dicts and Maps | `app/main.py` line 6; `src/server.js` lines 5–6 |
-| End-to-end / browser | Absent: no UI, no static assets, no browser tooling | Both child `README.md` files, `## Deliberate analysis gaps` |
+| End-to-end, warehouse journey | Partially present: the shipment journey runs end to end against a real process, with its own port, readiness gate and teardown | `test/e2e/shipment-flow.test.js` |
+| End-to-end, purchase journey and browser | Absent: the purchase journey has no harness, and there is no UI, static asset or browser tooling | Both child `README.md` files, `## Deliberate analysis gaps` |
 | Performance / load | Absent: no load tool or threshold in either manifest | `requirements.txt` lines 1–4; `package.json` lines 5–7 |
 | Security testing | Absent: no auth to exercise and no scanner configuration | Section 5.4.4; no SAST/DAST/dependency-scan config anywhere |
 | Automated execution (CI) | Absent: no workflow file exists | No `*.yml`/`*.yaml`, no `.github/`, no `Jenkinsfile` in the checkout |
@@ -6672,59 +6662,61 @@ The checkout contains five automated tests in total: four in `services/customer-
 | Service | Runner and version | Declared where | Supporting library |
 | --- | --- | --- | --- |
 | Customer Orders API | pytest `8.3.4` | `requirements.txt` line 3 | `httpx==0.28.1` (line 4), the transport behind `fastapi.testclient.TestClient` |
-| Warehouse Catalogue API | `node --test` (Node.js built-in; runtime version undeclared) | `package.json` line 5 | `node:assert/strict` (`test/routes.test.js` line 2) |
+| Warehouse Catalogue API | `node --test` (Node.js built-in; runtime version undeclared) | `package.json` line 5 | `node:assert/strict`; for the journey also `node:net`, `node:child_process`, `node:path` and `AbortSignal` |
 
-`requirements.txt` is a flat four-line list of exact `==` pins with no `-r` include and no runtime/test split, so `pip install -r requirements.txt` is simultaneously the test install; `pytest-cov`, `pytest-mock`, `pytest-asyncio` and every other plugin are absent. On the Node side `devDependencies` is `{}` (`package.json` line 7), so the runner ships with the runtime and no assertion library, HTTP harness (`supertest`) or mocking library is added.
+`requirements.txt` is a flat four-line list of exact `==` pins with no `-r` include and no runtime/test split, so `pip install -r requirements.txt` is simultaneously the test install; `pytest-cov`, `pytest-mock`, `pytest-asyncio` and every other plugin are absent. On the Node side `devDependencies` is `{}` (`package.json` line 7), so the runner ships with the runtime and no assertion library, HTTP harness (`supertest`) or mocking library is added — which is why the journey is written against `node:net` and `node:child_process` rather than a helper package.
 
-**Test organization structure.** Both suites are flat and self-contained.
+**Test organization structure.** Both suites are flat, and the warehouse suite now spans two files in two directories.
 
 | Path | Contents | Discovery rule |
 | --- | --- | --- |
 | `services/customer-orders-api/tests/test_routes.py` | 27 lines: one module-level `client = TestClient(app)`, one `setup_function`, four test functions | pytest's default `test_*.py` collection; no `conftest.py`, no classes, no markers, no parametrization |
 | `services/warehouse-catalogue-api/test/routes.test.js` | 18 lines: three `require` statements and one `test(...)` call | `node --test` invoked with no path argument (`package.json` line 5), so file discovery relies on Node's built-in test-file patterns under `test/` |
+| `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` | 236 editor lines (235 newline-terminated): five `require` statements, six module-level constants, two helpers (`startService`, `stopService`) and one `test(...)` call with an explicit 60 s timeout | Same discovery rule: `node --test` walks `test/` recursively, so `test/e2e/` is collected without configuration |
 
-There is no shared top-level test tree, no `unit/`, `integration/` or `e2e/` directory, no shared fixtures package and no test-utils module; the two directory names themselves differ (`tests/` for Python, `test/` for Node). Consequently no single command runs both suites, and no test in either service imports anything from the other.
+There is still no shared top-level test tree, no `unit/`, `integration/` or shared `e2e/` directory across services, no shared fixtures package and no test-utils module; each service keeps its own directory name (`tests/` for Python, `test/` for Node). Consequently no single command runs both suites, and no test in either service imports anything from the other. Within the warehouse package, `test/e2e/` is the project's own way of marking the process-level file apart from the route-level one.
 
 The suites are also working-directory bound. `python3 -m pytest -q` run inside `services/customer-orders-api` collects and passes the four tests, while the same command from the repository root fails at collection with `ImportError while importing test module … tests/test_routes.py` and `ModuleNotFoundError: No module named 'app'`, because `tests/` carries no `__init__.py` and no `conftest.py` or `pyproject.toml` adds the service directory to `sys.path`. `node --test` likewise only works from `services/warehouse-catalogue-api`: from the repository root npm fails before the runner starts (`ENOENT … Could not read package.json`).
 
-**Mocking strategy.** Neither stack contains a mocking, stubbing or spying mechanism — no `unittest.mock`, no `monkeypatch` fixture, no `pytest-mock`, no `supertest`, `nock` or `sinon`. Both suites exercise the real application object: the Python module imports `app, products, orders, users` from `app.main` (`test_routes.py` line 2) and the Node module requires `../src/server` (`routes.test.js` line 3).
+**Mocking strategy.** Neither stack contains a mocking, stubbing or spying mechanism — no `unittest.mock`, no `monkeypatch` fixture, no `pytest-mock`, no `supertest`, `nock` or `sinon`. All three files exercise the real application: the Python module imports `app, products, orders, users` from `app.main` (`test_routes.py` line 2), `routes.test.js` requires `../src/server` (line 3), and the journey requires nothing from `src/` at all — it spawns the entry point and speaks HTTP to it, which is a stronger form of substitution than any mock.
 
 | Seam | How the current tests handle it | Consequence |
 | --- | --- | --- |
 | In-memory store, Python | Real module-level dicts imported and cleared by `setup_function` via `users.clear()`, `products.clear()`, `orders.clear()` (lines 6–9) | Isolation holds for serial execution only; the dicts are the same singletons the app created at import |
-| In-memory store, Node.js | Untouched. The Maps are module-private (`server.js` lines 5–6) and never exported, so the test has no reset path | State persists for the process lifetime; a second test needing inventory would inherit whatever the first left |
-| Clock, ids, randomness | Not controlled. `uuid4()` calls (`main.py` lines 29, 42, 60) and `SHP-${shipments.size + 1}` (`server.js` line 32) are never asserted; only echoed request fields are | Exact-id assertions are impossible without a seam that does not exist; identity checks are limited to echoing the input |
+| In-memory store, Node.js | Split by file. `routes.test.js` never touches a store. The journey writes both Maps — an inventory item and a shipment, with the quantity reduced from 10 to 6 — but only inside a child process it spawned, which it stops in `finally` | Node isolation is achieved by process ownership rather than by a reset hook: the Maps stay private to `src/server.js` and the test simply outlives nothing it created |
+| Clock, ids, randomness | Not controlled. `uuid4()` calls (`main.py` lines 29, 42, 60) are never asserted. `SHP-${shipments.size + 1}` (`server.js` line 32) is asserted in the journey only because the child starts with an empty Map, so the first shipment is deterministically `SHP-1` | Asserting a generated id is possible in the journey precisely because the process is fresh; the Python suite still asserts only echoed request fields |
 | HTTP transport, Python | Substituted by the framework: `TestClient(app)` (line 4) drives the full ASGI stack in-process with no socket and no server process | Fast and deterministic, but proves nothing about network binding, wire serialisation or uvicorn behaviour |
-| HTTP transport, Node.js | Real: `app.listen(0)`, then `fetch` to `http://127.0.0.1:<port>` (lines 8–13) | The only socket-level assertion in the checkout; requires the environment to permit loopback binding |
+| HTTP transport, Node.js, in-process | Real: `app.listen(0)`, then `fetch` to `http://127.0.0.1:<port>` (lines 8–13) | Proves the socket path within the test's own process, and requires the environment to permit loopback binding |
+| HTTP transport, Node.js, spawned | Real and out-of-process: a reserved loopback port handed to `spawn(process.execPath, [ENTRY])`, a `/health` readiness poll, five `fetch` calls, then `SIGTERM` with a `SIGKILL` escalation (lines 27–40, 63–132, 140–231) | Proves `src/index.js`'s bind, the real port resolution from `PORT`, and handler behaviour with no test-process state involved — the only verification in the checkout that does |
 | External services | None exist in product code — no outbound HTTP call, no database driver, no broker client | Nothing to mock, which is why no mocking library is declared |
 
-**Code coverage requirements.** None are declared. There is no `.coveragerc`, no `pyproject.toml`, no `--cov` flag on any documented command, no `c8`/`nyc`/`jest` configuration and no coverage threshold; `pytest-cov` and `coverage` are neither pinned nor installed. The single measured figure available comes from the Node runtime rather than from repository configuration: `node --test --experimental-test-coverage` over the existing test reports `src/server.js` at **45.28% lines**, **100% branches**, **16.67% functions**, with lines 11–18, 24–35, 39–41 and 45–50 uncovered. The 100% branch figure is misleading on its own — the only entered handler (`/health`, line 8) contains no branch point — while 16.67% of functions means one of six handlers ran. No equivalent figure exists for the Python service.
+**Code coverage requirements.** None are declared. There is no `.coveragerc`, no `pyproject.toml`, no `--cov` flag on any documented command, no `c8`/`nyc`/`jest` configuration and no coverage threshold; `pytest-cov` and `coverage` are neither pinned nor installed. The single measured figure available comes from the Node runtime rather than from repository configuration: `node --test --experimental-test-coverage` over both Node files reports `src/server.js` at **45.28% lines**, **100% branches**, **16.67% functions**, with lines 11–18, 24–35, 39–41 and 45–50 uncovered. Those percentages are unchanged by the journey and the reason matters: the journey's requests are served by a spawned child, and the reporter only instruments code loaded into the test runner's own process, so its coverage of `src/server.js` sees only the in-process health probe. The 100% branch figure is misleading on its own — the only entered handler in that process (`/health`, line 8) contains no branch point — while 16.67% of functions means one of six handlers ran there. The report does show the journey file itself at 86.38% lines, 70.00% branches and 55.56% functions. No equivalent figure exists for the Python service.
 
 | Service | Operations exposed | Exercised by a test | Never entered |
 | --- | --- | --- | --- |
-| Customer Orders API | 7 (`main.py` lines 21–73) | `GET /health` 200, `POST /users` 201, `POST /products` 201 | `POST /login`, `GET /products`, `POST /orders` success path (stock decrement line 59, rounded total line 65), `GET /orders/{order_id}` |
-| Warehouse Catalogue API | 6 (`server.js` lines 8–51) | `GET /health` 200 | `POST /inventory`, `GET /inventory`, `POST /shipments`, `GET /shipments/:id`, `POST /shipments/:id/dispatch` |
+| Customer Orders API | 7 (`main.py` lines 21–73) | `GET /health` 200, `POST /users` 201, `POST /products` 201, `POST /orders` unknown-product 404 | `POST /login`, `GET /products`, `POST /orders` success path (stock decrement line 59, rounded total line 65), `GET /orders/{order_id}` |
+| Warehouse Catalogue API | 6 (`server.js` lines 8–51) | All six: `GET /health` 200 by both Node files, and `POST /inventory` 201, `GET /inventory` 200, `POST /shipments` 201, `GET /shipments/:id` 200 and `POST /shipments/:id/dispatch` 200 by the journey | No route is unentered; every rejection path on all five is |
 
-FastAPI also auto-mounts `/docs`, `/redoc` and `/openapi.json` (`main.py` line 5 sets no `docs_url` overrides); no test requests them. Guard coverage is thinner still: of the fourteen guard clauses catalogued in 5.4.3 (six in `main.py` lines 27, 36, 53, 55, 57, 71; eight in `server.js` lines 12, 15, 26, 27, 30, 40, 46, 47), exactly one — `product not found` at `main.py` lines 53–54 — is asserted.
+So route coverage stands at 10 of 13 operations — warehouse 6 of 6, customer 4 of 7. FastAPI also auto-mounts `/docs`, `/redoc` and `/openapi.json` (`main.py` line 5 sets no `docs_url` overrides); no test requests them. Guard coverage is unchanged and still thin: of the fourteen guard clauses catalogued in 5.4.3 (six in `main.py` lines 27, 36, 53, 55, 57, 71; eight in `server.js` lines 12, 15, 26, 27, 30, 40, 46, 47), exactly one — `product not found` at `main.py` lines 53–54 — is asserted, which is 1 of 14.
 
 **Test naming conventions.**
 
 | Aspect | Customer Orders API | Warehouse Catalogue API |
 | --- | --- | --- |
-| File name | `test_routes.py` — named for the route surface, not a unit | `routes.test.js` — same convention, Node's `*.test.js` suffix |
-| Test name | `test_<subject>_<expected outcome>` in snake_case: `test_health_probe`, `test_register_route_creates_user`, `test_product_route_creates_product`, `test_order_rejects_unknown_product` | Plain-English sentence passed to `test(...)`: `'health route responds'` (line 7) |
-| Grouping and selection | No classes, markers, ids or `skip`; subsets can only be selected with `-k` | No `describe`/suite nesting; intent is recorded in a comment at lines 5–6 instead of a grouping label |
+| File name | `test_routes.py` — named for the route surface, not a unit | `routes.test.js` — same convention, Node's `*.test.js` suffix; `e2e/shipment-flow.test.js` names the level (`e2e`) and the business flow (shipment) rather than a route |
+| Test name | `test_<subject>_<expected outcome>` in snake_case: `test_health_probe`, `test_register_route_creates_user`, `test_product_route_creates_product`, `test_order_rejects_unknown_product` | Plain-English sentences passed to `test(...)`: `'health route responds'` (line 7), and for the journey `'operator receives stock, reserves it in a shipment, dispatches it and reads both back'` — a single sentence naming the actor and the whole sequence |
+| Grouping and selection | No classes, markers, ids or `skip`; subsets can only be selected with `-k` | No `describe`/suite nesting; intent is recorded in the comments at `routes.test.js` lines 5–6 and, at length, at `shipment-flow.test.js` lines 7–9, 15–26, 42–43, 53–54 and 63–65 |
 
 **Test data management.**
 
 | Data concern | Implementation | Evidence |
 | --- | --- | --- |
-| Payload source | Inline literals inside each test body; no fixtures directory, factory, seed script, golden file or snapshot | `test_routes.py` lines 12, 15, 20, 25 |
-| Literal values in use | `a@example.com`/`pw`; `Keyboard`/25/8; product id `"missing"` with quantity 1 | Same lines |
-| Reset between tests | Python resets the three dicts before every test; Node requires no reset because its single test writes nothing | `test_routes.py` lines 6–9; `routes.test.js` lines 7–17 |
-| Seeding for future Node tests | Must go through the API (`POST /inventory`) because the Maps are unreachable from the test module | `server.js` lines 5–6, 53 |
+| Payload source | Inline literals inside each test body; no fixtures directory, factory, seed script, golden file or snapshot. The journey builds its fixtures through the API itself — `SKU-1`/`Widget`/10 on intake, then a 4-unit shipment to `Berlin` | `test_routes.py` lines 12, 15, 20, 25; `shipment-flow.test.js` lines 143, 168 |
+| Literal values in use | `a@example.com`/`pw`; `Keyboard`/25/8; product id `"missing"` with quantity 1; `SKU-1`/`Widget`/10/`reorderLevel` 5; quantity 4 to `Berlin`; expected remaining quantity 6 | Same lines |
+| Reset between tests | Python resets the three dicts before every test; the Node health probe writes nothing; the journey resets nothing because its state belongs to a child process it starts and stops | `test_routes.py` lines 6–9; `routes.test.js` lines 7–17; `shipment-flow.test.js` lines 23–137 |
+| Seeding for future Node tests | Must go through the API (`POST /inventory`) because the Maps are unreachable from the test module, or be confined to a freshly spawned process as the journey does | `server.js` lines 5–6, 53 |
 
-**Example test patterns.** The two suites express the same intent in their own idiom: call one route, assert the status code, assert one field of the response.
+**Example test patterns.** The three files express three levels of the same intent. The Python idiom is one route, one status assertion, one field assertion:
 
 ```python
 def test_register_route_creates_user():
@@ -6732,32 +6724,44 @@ def test_register_route_creates_user():
     assert response.status_code == 201
 ```
 
+The in-process Node idiom binds an ephemeral port and asserts a whole body:
+
 ```javascript
 const server = app.listen(0);
 const response = await fetch(`http://127.0.0.1:${server.address().port}/health`);
 assert.deepEqual(await response.json(), { status: 'ok' });
 ```
 
+The journey's idiom is spawn, wait with a bound, then address the child over loopback:
+
+```javascript
+const child = spawn(process.execPath, [ENTRY], { env: { ...process.env, PORT: String(port) } });
+const response = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+```
+
 #### 6.6.1.2 Integration Testing
 
-There is no integration tier, and the reasons are structural: no service calls another (`services/` holds two siblings with no shared code or identifier), no product code performs an outbound call, and neither manifest declares a database driver, ORM, broker client or scheduler. The two in-process analogues below are the closest the checkout comes, and the repository itself classifies neither as an integration test.
+There is no integration tier between the two services, and the reasons are structural: no service calls another (`services/` holds two siblings with no shared code or identifier), no product code performs an outbound call, and neither manifest declares a database driver, ORM, broker client or scheduler. What the checkout does now contain is a process-level tier inside one service, alongside the two in-process analogues that were already there.
 
 | Integration concern | State | Evidence |
 | --- | --- | --- |
 | Service-to-service contract | None — no cross-service call, shared schema or generated client | Two unrelated trees under `services/` |
-| HTTP contract over a real socket | Node.js: one route verified end to end inside one process (`listen` + `fetch`) | `test/routes.test.js` lines 8–13 |
+| HTTP contract over a real socket, in-process | Node.js: one route verified end to end inside the test's own process (`listen` + `fetch`) | `test/routes.test.js` lines 8–13 |
+| HTTP contract over a real socket, out-of-process | Node.js: five routes verified against a spawned service on a reserved port, from readiness through dispatch to read-back | `test/e2e/shipment-flow.test.js` lines 140–231 |
+| Process lifecycle as a test concern | Node.js: port reservation, `spawn`, readiness polling, per-request timeouts, `SIGTERM`/`SIGKILL` teardown and a 60 s backstop are all exercised | `test/e2e/shipment-flow.test.js` lines 12–21, 23–132 |
 | Full framework stack without a socket | Python: routing, model validation and JSON serialisation exercised in-process | `test_routes.py` line 4 |
 | Database | None — dicts and Maps are the only stores | `main.py` line 6; `server.js` lines 5–6 |
 | External service mocking | Not required — no outbound call exists | Manifests and source imports |
 
-**API testing strategy.** The strategy in force is one request per selected route with a status-code assertion plus one echoed-field assertion.
+**API testing strategy.** The strategy in force is one request per selected route with a status-code assertion plus a field assertion — and, in the journey, a state assertion that only becomes visible through a second route.
 
 | Service | Routes exercised | Assertion shape | Guards asserted |
 | --- | --- | --- | --- |
 | Customer Orders API | `/health`, `POST /users`, `POST /products`, `POST /orders` (rejection only) | Status code plus one JSON field equality | 1 of 6 |
-| Warehouse Catalogue API | `/health` | Status equality plus whole-body `deepEqual` | 0 of 8 |
+| Warehouse Catalogue API, `routes.test.js` | `/health` | Status equality plus whole-body `deepEqual` | 0 of 8 |
+| Warehouse Catalogue API, `shipment-flow.test.js` | `POST /inventory`, `POST /shipments`, `POST /shipments/:id/dispatch`, `GET /shipments/:id`, `GET /inventory` | Status equality, body assertions per step, and a cross-route assertion that the reserved quantity fell from 10 to 6 | 0 of 8 — the journey takes only the success path |
 
-The error contracts themselves are untested. Nothing asserts the `409` duplicate-e-mail (`main.py` line 27), the `401` invalid credentials (line 36), the `400` non-positive quantity (line 55), the `409` insufficient stock (line 57), the `404` unknown order (line 71), or on the Node side the `400` invalid payload, `409` duplicate SKU, `404` SKU not found, `400` non-positive quantity, `409` insufficient inventory, `404` shipment not found and `409` repeated dispatch (`server.js` lines 12, 15, 26, 27, 30, 40, 46, 47). Framework-level responses are untested too: FastAPI's `422` validation array and Express's `400` HTML for malformed JSON, `413` for bodies above the 100 kb default, and both services' framework-default `500` path.
+The error contracts themselves remain untested. Nothing asserts the `409` duplicate-e-mail (`main.py` line 27), the `401` invalid credentials (line 36), the `400` non-positive quantity (line 55), the `409` insufficient stock (line 57), the `404` unknown order (line 71), or on the Node side the `400` invalid payload, `409` duplicate SKU, `404` SKU not found, `400` non-positive quantity, `409` insufficient inventory, `404` shipment not found and `409` repeated dispatch (`server.js` lines 12, 15, 26, 27, 30, 40, 46, 47). Framework-level responses are untested too: FastAPI's `422` validation array and Express's `400` HTML for malformed JSON, `413` for bodies above the 100 kb default, and both services' framework-default `500` path.
 
 **Database integration testing.** Not applicable, because there is no database to integrate with (see section 6.2). The consequences are worth stating explicitly, since they constrain any future suite: there is no schema, migration or transaction to test; there is no seed dataset or teardown script; and an assertion of durability would fail by design, because a restart discards every record (`main.py` line 6; `server.js` lines 5–6). The write paths that a database would make transactional are instead non-atomic in memory — `main.py` decrements stock at line 59 before building the order at line 61, and `server.js` decrements at line 31 before storing the shipment at line 34 — so no test can currently distinguish a completed write from an interleaved one.
 
@@ -6769,35 +6773,44 @@ The error contracts themselves are untested. Nothing asserts the `409` duplicate
 | --- | --- | --- |
 | Prerequisite install | `pip install -r requirements.txt` — four exact pins | `npm install` — Express `4.21.2` plus an unpinned transitive tree (69 packages resolved here); no lockfile committed |
 | Working directory | `services/customer-orders-api`; a run from the repository root fails to import `app` | `services/warehouse-catalogue-api`; npm needs the local `package.json` |
-| Environment variables | None | None for the suite: it binds port `0` and never reads `PORT`, which only `src/index.js` line 2 uses |
-| Isolation unit | One pytest process whose shared singletons are cleared before each test | One child process per test file; in-file state is not reset |
+| Environment variables | None | None for the health probe, which binds port `0` and never reads `PORT`. The journey sets `PORT` explicitly for its child, because `src/index.js` logs the value it read rather than the port it bound |
+| Isolation unit | One pytest process whose shared singletons are cleared before each test | One child process per test file, and within the journey file a separate child process for the service under test; in-file state is reset by discarding that child |
+| Loopback sockets | None | Two: the probe socket used to reserve a free port (closed before hand-over) and the child's listener |
 
-Version control over the environment is limited to the submodule pins (`04259f8` for the Python child, `f9f72d1` for the Node child, per the parent tree). There is no container image, no virtualenv requirement file, no `.python-version`, no `.nvmrc` and no `engines` field, so neither interpreter version is enforced. Verified state in this checkout: `python3 -m pytest -q` reports `4 passed` in 0.19 s, and `npm test` reports `# pass 1` once `npm install` has run.
+Version control over the environment is limited to the submodule pins (`04259f8` for the Python child, `5f61e29` for the Node child, per the parent tree). There is no container image, no virtualenv requirement file, no `.python-version`, no `.nvmrc` and no `engines` field, so neither interpreter version is enforced — although the journey's use of `AbortSignal.any` raises the effective Node floor to 20.3. Verified state in this checkout: `python3 -m pytest -q` reports `4 passed` in 0.19 s, and `npm test` reports `# tests 2`, `# pass 2` once `npm install` has run, in about 0.28 s in total with the journey itself taking roughly 0.18 s.
 
 #### 6.6.1.3 End-to-End Testing
 
-No end-to-end suite exists, and there is no user interface to automate. The journeys below are the ones the route surfaces and both READMEs identify as the meaningful end-to-end paths; each is recorded here as evidence of the gap, not as an implemented scenario.
+One end-to-end suite now exists, and it is confined to the warehouse package. `test/e2e/shipment-flow.test.js` runs the service as its own process and drives the shipment journey through the public HTTP surface; the purchase journey still has no harness, and there is no user interface to automate at all.
 
-| Candidate journey | Steps it would exercise | State |
+| Journey | Steps exercised | State |
 | --- | --- | --- |
-| Customer purchase (Python) | `POST /users` → `POST /login` → `POST /products` → `GET /products` → `POST /orders` → `GET /orders/{order_id}` | Absent; `README.md` line 13 names invalid login, duplicate registration, stock decrement and computed totals as untested |
-| Warehouse dispatch (Node.js) | `POST /inventory` → `POST /shipments` → `GET /shipments/:id` → `POST /shipments/:id/dispatch` | Absent; `README.md` line 13 names receiving inventory, creating, verifying the decrement, retrieving and dispatching a shipment |
+| Warehouse shipment (Node.js) | `POST /inventory` → `POST /shipments` → `POST /shipments/:id/dispatch` → `GET /shipments/:id` → `GET /inventory`, asserting the remaining quantity | Implemented in `test/e2e/shipment-flow.test.js`; every rejection path on those routes stays unasserted, and the README's claim that the journey is untested is stale |
+| Customer purchase (Python) | `POST /users` → `POST /login` → `POST /products` → `GET /products` → `POST /orders` → `GET /orders/{order_id}` | Absent; `README.md` line 13 names invalid login, duplicate registration, stock decrement and computed totals as untested, and no test performs login, catalogue listing or order read-back |
 | Cross-service flow | No identifier or call crosses the two services | Not applicable |
 
-**UI automation approach.** Not applicable: neither service ships a front end, a template directory, a static asset or a JavaScript client, and neither manifest declares Playwright, Cypress, Selenium, Puppeteer or any other browser driver. The only browser-adjacent surface is FastAPI's auto-generated `/docs`, `/redoc` and `/openapi.json` (`main.py` line 5), which no test requests; the closest available UI substitute would be a contract test against `/openapi.json`. Node.js serves HTML on no route except its framework-default 404 page.
+**The implemented harness, in full.** The design decisions below are what make the journey reproducible rather than flaky, and each is visible in the file:
 
-**Test data setup and teardown.** An end-to-end run would have to build its own fixtures through the API, because no seed mechanism exists — and it can never clean up after itself through the API.
+- **A parent-reserved port, not `PORT=0`.** `src/index.js` logs the `PORT` value it read rather than the port it bound, so an ephemeral child port would be unknowable. The test therefore opens a `net` server on `127.0.0.1:0`, reads the assigned port, closes the probe, and only then hands that number to the child through `PORT` (lines 27–40).
+- **A bounded readiness gate.** Readiness is `GET /health` polled every 100 ms inside a 10 s deadline, with each attempt bounded by `AbortSignal.any([stopWaiting.signal, AbortSignal.timeout(min(2000, remaining))])`, so a socket that connects but never answers cannot outlive the budget (lines 12–13, 17, 63–111).
+- **A 60 s backstop.** The test declares `{ timeout: 60000 }`, above the internal worst case of 10 s readiness plus five 5 s requests plus 5 s teardown, so the backstop can never pre-empt a bounded failure that reports its own cause (lines 19–21, 134–135).
+- **Five bounded requests.** Each request carries `AbortSignal.timeout(5000)` and a step-named `catch` that rethrows with the operation in the message (lines 144–221).
+- **Diagnosable failure.** Both child pipes are drained into one buffer, so a failed start reports the child's output, and status assertions embed the response body in their message (lines 44–52, 149–153).
+- **Owned teardown.** `stopService` returns early if the child already exited, otherwise sends `SIGTERM` with a 5 s `SIGKILL` escalation, re-checking after the kill because the child can exit between the guard and the listener registration (lines 115–132). The journey awaits it in `finally`.
+
+**Test data setup and teardown.** The table below replaces the earlier gap statement: process ownership is now the implemented cleanup strategy, and it is the only one available because no route deletes.
 
 | Phase | Customer Orders API | Warehouse Catalogue API |
 | --- | --- | --- |
-| Setup | In-process `POST /users` and `POST /products`; no seed file | `POST /inventory` over HTTP; no seed file |
-| Teardown | `users.clear()` and friends work only inside the process; an out-of-process run cannot reset them | No reset path at all: the Maps are private, so only a process restart clears them |
-| Hard constraint | Neither service registers a `DELETE`, `PUT` or `PATCH` route, so created records cannot be removed by any caller; an end-to-end harness must therefore own process lifecycle rather than fixture cleanup | Same |
+| Setup | In-process `POST /users` and `POST /products`; no seed file | `POST /inventory` over HTTP against the spawned child; no seed file |
+| Teardown | `users.clear()` and friends work only inside the process; an out-of-process run cannot reset them | Implemented: the child that holds the inventory and shipment records is stopped in `finally`, so teardown is process termination rather than store cleanup |
+| Hard constraint | Neither service registers a `DELETE`, `PUT` or `PATCH` route, so created records cannot be removed by any caller; an end-to-end harness must therefore own process lifecycle rather than fixture cleanup | Satisfied by the journey, and the reason a second journey scenario needs a second child rather than a reset |
 
-**Performance testing requirements.** None exist: no load generator, benchmark or threshold appears in either manifest, and section 5.4.5 records no latency, throughput or availability objective. Three structural facts would shape any harness added later — the documented Python command starts a single uvicorn worker, neither service configures a request timeout, and both stores grow without eviction. A harness must also expect the Node shipment identifier to derive from collection size (`server.js` line 32), so deterministic assertions require a fresh process per scenario.
+**UI automation approach.** Not applicable: neither service ships a front end, a template directory, a static asset or a JavaScript client, and neither manifest declares Playwright, Cypress, Selenium, Puppeteer or any other browser driver. The only browser-adjacent surface is FastAPI's auto-generated `/docs`, `/redoc` and `/openapi.json` (`main.py` line 5), which no test requests; the closest available UI substitute would be a contract test against `/openapi.json`. Node.js serves HTML on no route except its framework-default 404 page.
+
+**Performance testing requirements.** None exist: no load generator, benchmark or threshold appears in either manifest, and section 5.4.5 records no latency, throughput or availability objective. Three structural facts would shape any harness added later — the documented Python command starts a single uvicorn worker, neither service configures a request timeout, and both stores grow without eviction. A harness must also expect the Node shipment identifier to derive from collection size (`server.js` line 32), so deterministic assertions require a fresh process per scenario — the constraint the journey already honours.
 
 **Cross-browser testing strategy.** Not applicable, since there is no browser-facing surface to verify across engines. The only client contract that exists is HTTP plus JSON, and the JSON shapes differ deliberately between the services (`{"detail": …}` on Python versus `{"error": …}` on Node for the same status codes, per section 5.4.3).
-
 
 ### 6.6.2 Test Automation
 
@@ -6817,22 +6830,23 @@ Nothing in the checkout runs either suite automatically. Automation today consis
 | `python3 -m pytest -q` | `services/customer-orders-api` | `4 passed`, 0.19 s, exit 0 |
 | `pytest -q` (the documented form, `README.md` line 10) | `services/customer-orders-api` | Same four tests; `app` resolves only from this directory |
 | `python3 -m pytest -q` | Repository root | Collection error: `ModuleNotFoundError: No module named 'app'`, exit 1 |
-| `npm test` → `node --test` | `services/warehouse-catalogue-api` | Exit 1 with `ERR_TEST_FAILURE` before `npm install`; `# pass 1` after it |
+| `npm test` → `node --test` | `services/warehouse-catalogue-api` | Exit 1 with `ERR_TEST_FAILURE` before `npm install`; after it, `# tests 2`, `# pass 2`, `# fail 0`, `# duration_ms ≈ 280`, with the journey reporting about 180 ms |
+| `node --test --experimental-test-coverage` | `services/warehouse-catalogue-api` | Adds a coverage table: `src/server.js` 45.28 / 100.00 / 16.67, `test/e2e/shipment-flow.test.js` 86.38 / 70.00 / 55.56, `test/routes.test.js` 100 / 100 / 100 |
 
-**Parallel test execution.** The two runners differ by default. `node --test` executes each test file in its own child process and may run files concurrently, but with a single file that yields no parallelism. pytest runs serially in one process: xdist is neither installed nor declared, and the suite's reliance on shared module-level dicts (`main.py` line 6) means intra-service parallelism would break isolation as written. The two suites are independent of each other and could run concurrently today, since the Python suite opens no socket and the Node suite binds an ephemeral port.
+**Parallel test execution.** The two runners differ by default, and the Node runner now has two files to schedule. `node --test` executes each test file in its own child process and may run files concurrently, so `routes.test.js` and `e2e/shipment-flow.test.js` can overlap — safely, because they share no port, no store and no process: the health probe binds an OS-assigned ephemeral port and closes it, while the journey reserves its own free port and spawns its own child. pytest runs serially in one process: xdist is neither installed nor declared, and the suite's reliance on shared module-level dicts (`main.py` line 6) means intra-service parallelism would break isolation as written. The two suites are independent of each other and could run concurrently today.
 
 | Dimension | Customer Orders API | Warehouse Catalogue API |
 | --- | --- | --- |
-| Runner parallelism | Serial, single process, no xdist | Child process per test file, files may run concurrently |
-| State subject to interference | Module-level `users`, `products`, `orders` cleared per test | Module-level `inventory`, `shipments` Maps, never cleared |
-| Cross-suite interference | None: no shared port, file or store | None: does not read anything from the Python child |
+| Runner parallelism | Serial, single process, no xdist | Child process per test file; the two files may run concurrently |
+| State subject to interference | Module-level `users`, `products`, `orders` cleared per test | Module-level `inventory`, `shipments` Maps, never cleared; each file either ignores them (`routes.test.js`) or owns a child that holds them (`shipment-flow.test.js`) |
+| Cross-suite interference | None: no shared port, file or store | None: does not read anything from the Python child, and the journey's port is reserved per run |
 
 **Test reporting requirements.** None are defined, and no machine-readable report is produced.
 
 | Suite | Report shape on stdout | Persisted artifact |
 | --- | --- | --- |
 | pytest | `-q` progress dots, a warnings summary, and a final `4 passed` line | None; the only residue is an untracked `.pytest_cache/` directory in the service tree |
-| `node --test` | TAP-like summary: `1..1`, `# tests 1`, `# pass 1`, `# fail 0`, `# duration_ms` | None |
+| `node --test` | TAP-like summary listing both files: `1..2`, `# tests 2`, `# pass 2`, `# fail 0`, `# duration_ms`, with a per-test `duration_ms` for the journey and the health probe | None |
 
 No `--junitxml`, `--html`, `--reporter` or coverage upload appears in any command, so a CI system added later would have to invent its own result collection.
 
@@ -6843,6 +6857,7 @@ No `--junitxml`, `--html`, `--reporter` or coverage upload appears in any comman
 | Python assertion failure | pytest exit 1 plus a `FAILED` summary line | Developer reruns manually |
 | Python collection error | Exit 1: `Exit: 1 error during collection` (observed running from the repository root) | None automated |
 | Node assertion or `require` failure | `node --test` exit 1 with `failureType: 'testCodeFailure'`, `code: 'ERR_TEST_FAILURE'` (observed while Express was not installed) | None automated |
+| Journey start-up failure | The journey fails with a step-named message carrying the child's captured output, or with `service did not become ready on port <n> within 10000 ms` plus the last attempt's failure | Developer reads the message and reruns manually |
 | Regression merged after a green run | Nothing re-runs either suite | Undetected until a developer runs the command |
 
 No retry, quarantine, bisect, failure notification or automatic issue creation exists in the repository.
@@ -6851,12 +6866,13 @@ No retry, quarantine, bisect, failure notification or automatic issue creation e
 
 | Flakiness source | Risk level | Basis |
 | --- | --- | --- |
-| Shared mutable state | Medium: mitigated for serial Python runs, unmitigated on Node once a second test needs the Maps | `test_routes.py` lines 6–9; `server.js` lines 5–6 |
-| Port binding | Low: the Node test binds port `0` and lets the OS choose; Python binds nothing | `routes.test.js` line 8 |
-| Order-dependent identifiers | High for future Node tests: shipment ids derive from `shipments.size + 1` | `server.js` line 32 |
+| Shared mutable state | Low: cleared for serial Python runs, and confined to an owned child process on Node | `test_routes.py` lines 6–9; `shipment-flow.test.js` lines 23–137 |
+| Port binding | Low: the health probe binds port `0` and lets the OS choose; the journey reserves a free port and closes the probe before hand-over; Python binds nothing | `routes.test.js` line 8; `shipment-flow.test.js` lines 27–34 |
+| Start-up timing | Bounded rather than unbounded: a 10 s readiness deadline with a 100 ms interval and a 2 s per-attempt cap, so a slow start fails deterministically instead of hanging | `shipment-flow.test.js` lines 12–21, 63–111 |
+| Teardown races | Handled: the child is re-checked after `SIGTERM` because it can exit between the guard and the listener registration, and `SIGKILL` is escalated after 5 s | `shipment-flow.test.js` lines 115–132 |
+| Order-dependent identifiers | Managed in the journey (a fresh child makes `SHP-1` deterministic) and still unmanaged for any future in-process Node test | `server.js` line 32 |
 | Dependency resolution drift | Medium: no lockfile committed, so every `npm install` re-resolves the transitive tree (69 packages here) | `package.json` line 6; no `package-lock.json` in the tree |
 | Working-directory coupling | Medium: the Python suite fails at collection outside its own directory | Verified `ModuleNotFoundError` from the repository root |
-
 
 ### 6.6.3 Quality Metrics
 
@@ -6866,14 +6882,15 @@ No quantitative quality target exists anywhere in the checkout: not a coverage p
 
 | Metric | Target declared | Measured value | Basis |
 | --- | --- | --- | --- |
-| Line coverage, `src/server.js` | None | 45.28% | `node --test --experimental-test-coverage` over the existing suite (Node v22.23.5) |
+| Line coverage, `src/server.js` | None | 45.28% | `node --test --experimental-test-coverage` (Node v22.23.5); the figure covers the in-process health probe only, because the journey's server-side execution happens in a child the reporter does not instrument |
 | Function coverage, `src/server.js` | None | 16.67% — 1 of 6 handlers | Same run |
 | Branch coverage, `src/server.js` | None | 100.00% — the only entered handler has no branch point | Same run |
+| Line coverage, `test/e2e/shipment-flow.test.js` | None | 86.38% | Same run; the uncovered lines are failure branches a green run never enters |
 | Line coverage, `app/main.py` | None | Not measured: no coverage tooling pinned or installed | `requirements.txt` lines 1–4 |
 
-The structural picture is clearer than the percentages: the Node suite enters one of six handlers, leaving `server.js` lines 11–18, 24–35, 39–41 and 45–50 uncovered, and the Python suite never enters four of its seven route handlers (`POST /login`, `GET /products`, the `POST /orders` success path and `GET /orders/{order_id}`). Guard-clause coverage, the code that carries every rejection contract, stands at 1 of 14.
+The structural picture is clearer than the percentages: the instrumented Node process enters one of six handlers, leaving `server.js` lines 11–18, 24–35, 39–41 and 45–50 uncovered there, while the spawned child exercises all six at runtime — which is precisely why the percentage understates the package. The Python suite never enters four of its seven route handlers (`POST /login`, `GET /products`, the `POST /orders` success path and `GET /orders/{order_id}`). Guard-clause coverage, the code that carries every rejection contract, stands at 1 of 14, because the journey walks only the success path.
 
-**Test success rate requirements.** None are defined, and a green run carries a qualified meaning that both READMEs state explicitly. `services/customer-orders-api/README.md` line 13 records that the suite "does not yet prove a real HTTP customer purchase journey from a separately running service, nor a browser/storefront journey", and names invalid login, duplicate registration, stock decrement and computed order totals as untested; `services/warehouse-catalogue-api/README.md` line 13 states that "Only the health route is currently tested". Five of five tests pass in this checkout (four Python, one Node), which is fully consistent with every one of those gaps remaining open.
+**Test success rate requirements.** None are defined, and a green run carries a qualified meaning. Six of six tests pass in this checkout (four Python, two Node), and every declared gap remains open regardless: `services/customer-orders-api/README.md` line 13 records that the suite "does not yet prove a real HTTP customer purchase journey from a separately running service, nor a browser/storefront journey", and names invalid login, duplicate registration, stock decrement and computed order totals as untested. The warehouse README's statement that "Only the health route is currently tested" is now stale: five of its six routes are exercised end to end by the journey, while every warehouse rejection path — duplicate SKU, insufficient inventory, repeated dispatch, invalid payloads, unknown identifiers — remains unasserted. A green `npm test` is therefore consistent with the README's claim only in the sense that the README no longer describes the suite.
 
 **Performance test thresholds.** None exist. No latency, throughput, concurrency, memory or availability threshold appears in either manifest, and section 5.4.5 records no service-level objective. The properties a threshold would guard are therefore unmeasured: keyed reads are O(1) but listings serialise entire collections (`main.py` line 48; `server.js` line 21), neither store evicts, and neither service configures a timeout.
 
@@ -6888,16 +6905,16 @@ The structural picture is clearer than the percentages: the Node suite enters on
 | Secret scanning, SAST, DAST | No | No security tooling, workflow or configuration anywhere |
 | Merge blocked on red tests | No | No pipeline at all (see 3.6) |
 
-**Documentation requirements.** The documented testing contract is confined to two sections in each child README: `## Existing tests`, which gives exactly one command per service (`README.md` line 10 in both), and `## Deliberate analysis gaps`, which enumerates the untested behaviour (`README.md` lines 12–13 in both). There is no `CONTRIBUTING` file, no test plan, no testing decision record and no docstring in either test module; the single statement of test intent is the comment at `test/routes.test.js` lines 5–6 — "Full workflow coverage is intentionally absent from this fixture."
+**Documentation requirements.** The documented testing contract is confined to two sections in each child README: `## Existing tests`, which gives exactly one command per service (`README.md` line 10 in both), and `## Deliberate analysis gaps`, which enumerates the untested behaviour (`README.md` lines 12–13 in both) and, on the warehouse side, no longer matches the code. There is no `CONTRIBUTING` file, no test plan, no testing decision record and no docstring in either test module. Two comments state intent: `routes.test.js` lines 5–6 — "Full workflow coverage is intentionally absent from this fixture" — which is accurate for that file, and the header of `shipment-flow.test.js` lines 7–9, which records why the journey spawns the service instead of binding it in-process.
 
 **Constraints any future suite must honour.** These follow directly from the code, not from preference:
 
 - Run each suite from its own service directory; the Python module imports `app` by bare package name and npm requires a local `package.json`.
-- Reset process state between tests. The Python singletons can be cleared from inside the process; the Node Maps cannot, so isolation there requires a fresh process per test file.
-- Bind ephemeral ports (`app.listen(0)`) rather than a fixed one, as the existing Node test does.
+- Reset process state between tests. The Python singletons can be cleared from inside the process; the Node Maps cannot, so isolation there requires a fresh process — either the per-file process `node --test` already provides or an owned child as the journey demonstrates.
+- Bind ephemeral ports (`app.listen(0)`, or a reserved free port for a spawned child) rather than a fixed one.
 - Own process lifecycle for any multi-step journey, because neither service registers a `DELETE`, `PUT` or `PATCH` route and records can never be removed through the API.
-- Never assert a generated identifier (`uuid4()` values in `main.py`; `SHP-${shipments.size + 1}` in `server.js` line 32) unless a seam is introduced first.
-
+- Never assert a generated identifier (`uuid4()` values in `main.py`; `SHP-${shipments.size + 1}` in `server.js` line 32) unless the process is fresh — which is what makes `SHP-1` assertable in the journey and unassertable in-process.
+- Give every request and every readiness attempt its own bound, and give the whole test a backstop above the sum of them.
 
 ### 6.6.4 Required Diagrams
 
@@ -6907,7 +6924,7 @@ The three diagrams below record the testing arrangement as built. They deliberat
 
 ```mermaid
 flowchart TD
-  DEV["Developer at the pinned checkout<br/>customer-orders-api 04259f8<br/>warehouse-catalogue-api f9f72d1"] --> CHOOSE{"Which service?"}
+  DEV["Developer at the pinned checkout<br/>customer-orders-api 04259f8<br/>warehouse-catalogue-api 5f61e29"] --> CHOOSE{"Which service?"}
   CHOOSE -->|"Python"| P1
   CHOOSE -->|"Node.js"| N1
   subgraph PyTier["Customer Orders API — pytest 8.3.4"]
@@ -6920,17 +6937,21 @@ flowchart TD
   end
   subgraph NodeTier["Warehouse Catalogue API — node --test"]
     N1["npm install<br/>express 4.21.2, no lockfile"] --> N2["cd services/warehouse-catalogue-api"]
-    N2 --> N3["npm test = node --test"]
-    N3 --> N4["app.listen(0)<br/>ephemeral port"]
-    N4 --> N5["global fetch to<br/>127.0.0.1:port/health"]
-    N5 --> N6["assert.equal status 200<br/>assert.deepEqual body"]
-    N6 --> N7["server.close() in finally"]
-    N7 --> N8{"The single test passes?"}
+    N2 --> N3["npm test = node --test<br/>discovers both files"]
+    N3 --> N4["routes.test.js<br/>app.listen(0), fetch /health"]
+    N4 --> N5["assert.equal status 200<br/>assert.deepEqual body"]
+    N5 --> N6["server.close() in finally"]
+    N3 --> N7["e2e/shipment-flow.test.js<br/>reserve a free port with net"]
+    N7 --> N8["spawn src/index.js<br/>with PORT set"]
+    N8 --> N9["poll GET /health<br/>100 ms interval, 10 s budget"]
+    N9 --> N10["five bounded requests<br/>intake, shipment, dispatch, reads"]
+    N10 --> N11["SIGTERM, then SIGKILL after 5 s"]
+    N11 --> N12{"Both tests pass?"}
   end
   P7 -->|"no"| PF["pytest exit 1<br/>FAILED summary on stdout"]
   P7 -->|"yes"| PP["exit 0<br/>4 passed"]
-  N8 -->|"no"| NF["node --test exit 1<br/>ERR_TEST_FAILURE"]
-  N8 -->|"yes"| NP["exit 0<br/># pass 1"]
+  N12 -->|"no"| NF["node --test exit 1<br/>ERR_TEST_FAILURE"]
+  N12 -->|"yes"| NP["exit 0<br/># tests 2, # pass 2"]
   PP --> NOGATE["No pipeline, hook or gate<br/>consumes the exit code"]
   NP --> NOGATE
   PF --> NOGATE
@@ -6951,17 +6972,21 @@ flowchart LR
     PYCLIENT --> PYSTORE
   end
   subgraph NodeEnv["Node.js test environment"]
-    NNM["node_modules<br/>express 4.21.2 plus transitive tree<br/>installed, never committed"] --> NTEST["node --test child process<br/>CWD services/warehouse-catalogue-api"]
+    NNM["node_modules<br/>express 4.21.2 plus transitive tree<br/>installed, never committed"] --> NTEST["node --test child processes<br/>CWD services/warehouse-catalogue-api"]
     NTEST --> NSRV["src/server.js<br/>exports app"]
     NSRV --> NMAPS["module-level Maps<br/>inventory, shipments"]
     NTEST --> NSOCK["ephemeral loopback port<br/>app.listen(0)"]
     NSOCK --> NCLIENT["global fetch client"]
+    NTEST --> NJOURNEY["journey process<br/>test/e2e/shipment-flow.test.js"]
+    NJOURNEY --> NPROBE["net probe reserves<br/>a free loopback port"]
+    NJOURNEY --> NCHILD["spawned src/index.js child<br/>PORT handed over, stdio piped"]
+    NCHILD --> NCHILDMAPS["its own Map instances<br/>written by the journey, dropped on teardown"]
   end
   ABSENT["No database, broker, stub server,<br/>container image, CI agent or shared fixtures"] -.-> PYRUN
   ABSENT -.-> NTEST
 ```
 
-The two environments share nothing: separate dependency installs, separate working directories, separate processes and separate state. The Python side never opens a socket, while the Node side must be able to bind loopback; that asymmetry is the main environmental difference between the suites, and it is why the two can be run concurrently without interference.
+The two environments share nothing: separate dependency installs, separate working directories, separate processes and separate state. The Python side never opens a socket; the Node side must bind loopback three times over — once for the health probe, once for the reservation probe and once in the child. That asymmetry is the main environmental difference between the suites, and it is why they can be run concurrently without interference.
 
 #### 6.6.4.3 Test Data Flow
 
@@ -6976,16 +7001,25 @@ flowchart TD
     A7["Next test begins"] --> A8["setup_function<br/>clear users, products, orders"]
     A8 --> A1
   end
-  subgraph NodeFlow["Warehouse Catalogue API — single-test data flow"]
+  subgraph NodeProbe["Warehouse Catalogue API — in-process health flow"]
     B1["No request body"] --> B2["fetch GET /health<br/>on ephemeral port"]
     B2 --> B3["server.js line 8<br/>constant response body"]
     B3 --> B4["assert.equal status 200<br/>assert.deepEqual body"]
-    B5["inventory and shipments Maps<br/>never touched, never reset"] -.-> B6["state survives for the whole process"]
+    B5["inventory and shipments Maps<br/>never touched in this process"] -.-> B6["no state to reset"]
+  end
+  subgraph NodeJourney["Warehouse Catalogue API — spawned journey data flow"]
+    C1["POST /inventory<br/>SKU-1, Widget, 10"] --> C2["child inventory Map<br/>reorderLevel defaulted to 5"]
+    C2 --> C3["POST /shipments<br/>4 units to Berlin"]
+    C3 --> C4["quantity decremented to 6<br/>shipment SHP-1 created"]
+    C4 --> C5["POST dispatch<br/>status dispatched, carrier standard"]
+    C5 --> C6["GET /shipments/SHP-1<br/>and GET /inventory"]
+    C6 --> C7["assert statuses, status field,<br/>carrier and remaining quantity 6"]
+    C7 --> C8["finally: SIGTERM child,<br/>SIGKILL after 5 s"]
+    C8 --> C9["child Maps discarded with<br/>the process"]
   end
 ```
 
-Test data is created, asserted and discarded entirely inside one process, with no file, fixture module or external store anywhere in the path. The Python loop closes because `setup_function` can reach the dicts it imports; the Node loop does not close at all, since the Maps are private to `src/server.js` — the structural detail that makes a second Node test file the first real design decision for anyone extending that suite.
-
+Test data is created, asserted and discarded inside one process in the Python and health-probe flows, with no file, fixture module or external store anywhere in the path. The Python loop closes because `setup_function` can reach the dicts it imports. The journey's loop closes differently and just as completely: it builds both fixtures through the API, asserts across two routes, and hands the cleanup to process termination. That is why a second journey scenario would need a second child rather than a reset — and why the private Maps are no longer an obstacle to stateful Node testing.
 
 ### 6.6.5 References
 
@@ -6999,14 +7033,14 @@ Test data is created, asserted and discarded entirely inside one process, with n
 - `services/customer-orders-api/app/__init__.py` — 0 bytes; the only packaging artefact, present so `app.main` imports through the package path.
 - `services/customer-orders-api/tests/test_routes.py` — the four tests, the module-level `TestClient(app)` (line 4), the `setup_function` store reset (lines 6–9), inline literal payloads (lines 12, 15, 20, 25) and the assertion style.
 - `services/customer-orders-api/.pytest_cache/` — untracked residue of a prior run; `v/cache/nodeids` lists exactly the four test ids, confirming the collected suite.
-- `services/warehouse-catalogue-api/package.json` — `"test": "node --test"` with no path argument, `express` pinned to `4.21.2`, and an empty `devDependencies` (lines 5–7).
-- `services/warehouse-catalogue-api/README.md` — the documented `npm install` / `npm start` / `npm test` commands and the `## Deliberate analysis gaps` statement that only the health route is tested (lines 9–13).
+- `services/warehouse-catalogue-api/package.json` — `"test": "node --test"` with no path argument, `express` pinned to `4.21.2`, and an empty `devDependencies` (lines 5–7); the missing path argument is what makes `test/e2e/` part of the run.
+- `services/warehouse-catalogue-api/README.md` — the documented `npm install` / `npm start` / `npm test` commands and the `## Deliberate analysis gaps` statement (lines 9–13). Its claim that only the health route is tested no longer matches the package, because the journey exercises five routes; the boundary and conflict items in that list are still open.
 - `services/warehouse-catalogue-api/src/server.js` — the six route operations, the private `inventory`/`shipments` Maps (lines 5–6), the eight guard clauses (lines 12, 15, 26, 27, 30, 40, 46, 47), the size-derived shipment id (line 32) and the `module.exports = app` seam (line 53).
-- `services/warehouse-catalogue-api/src/index.js` — the only environment variable read in the checkout (`process.env.PORT`, line 2), which the test suite does not depend on.
-- `services/warehouse-catalogue-api/test/routes.test.js` — the single health test, its ephemeral-port binding (line 8), the `fetch` round trip (line 11), the `deepEqual` body assertion (line 13), the `server.close()` in `finally` (lines 14–16) and the intentional-scope comment (lines 5–6).
+- `services/warehouse-catalogue-api/src/index.js` — the only environment variable read in the checkout (`process.env.PORT`, line 2), which the health probe ignores and the journey sets explicitly; also the file the journey spawns, because it is the one that calls `listen`.
+- `services/warehouse-catalogue-api/test/routes.test.js` — the single health test, its ephemeral-port binding (line 8), the `fetch` round trip (line 11), the `deepEqual` body assertion (line 13), the `server.close()` in `finally` (lines 14–16) and the intentional-scope comment (lines 5–6), which is accurate for that file and for that file only.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — the process-level journey and the whole of its harness: the `net` probe that reserves a free port and closes it before hand-over (lines 27–34), `spawn` of `src/index.js` with `PORT` and piped stdio (lines 36–40), the single drained output buffer (lines 44–52), the spawn-error abort (lines 55–61), the readiness loop bounded by a 10 s deadline, a 100 ms interval and a 2 s per-attempt `AbortSignal.any` composition (lines 63–111), `stopService` with `SIGTERM` and a 5 s `SIGKILL` escalation (lines 115–132), the single test with its 60 s backstop (lines 134–235) and the five requests each carrying `AbortSignal.timeout(5000)` with step-named failures (lines 140–231).
 
-Two documented commands were executed in this checkout to confirm the reported behaviour rather than infer it: `python3 -m pytest -q` in `services/customer-orders-api` (4 passed, 0.19 s, exit 0) and `npm test` in `services/warehouse-catalogue-api` (exit 1 before `npm install`, `# pass 1` afterwards). Coverage figures for `src/server.js` come from the Node runtime's built-in reporter run over that same suite. No web sources were consulted; every claim in this section derives from the files above and from those executions.
-
+Two documented commands were executed in this checkout to confirm the reported behaviour rather than infer it: `python3 -m pytest -q` in `services/customer-orders-api` (4 passed, 0.19 s, exit 0) and `npm test` in `services/warehouse-catalogue-api` (exit 1 before `npm install`, then `# tests 2`, `# pass 2`, `# fail 0` in about 0.28 s, with the journey itself taking roughly 0.18 s). Coverage figures for `src/server.js` and both Node test files come from the Node runtime's built-in reporter run over that same suite. No web sources were consulted; every claim in this section derives from the files above and from those executions.
 
 # 7. User Interface Design
 
@@ -7016,7 +7050,7 @@ Two documented commands were executed in this checkout to confirm the reported b
 
 The repository defines no user interface. It contains two headless JSON/REST services and no browser-facing client, no view layer, no stylesheet, no design asset and no client-side script. Every file in the parent repository and in both submodules is a Python module, a CommonJS module, a Markdown document or a dependency manifest.
 
-The evidence is exhaustive rather than sampled: the complete working tree holds 13 files outside `.git`, `__pycache__` and `.pytest_cache` — 5 tracked files in `services/customer-orders-api`, 5 in `services/warehouse-catalogue-api`, and 3 in the parent. Each submodule has exactly one commit, and `git log --diff-filter=D` shows that no file has ever been deleted from either, so no UI was removed from history either.
+The evidence is exhaustive rather than sampled: the complete working tree holds 14 files outside `.git`, `__pycache__` and `.pytest_cache` — 5 tracked files in `services/customer-orders-api`, 6 in `services/warehouse-catalogue-api`, and 3 in the parent. The customer submodule has exactly one commit; the warehouse submodule has four, the last three of which add, harden and correct its end-to-end test while changing no server file. `git log --diff-filter=D` shows that no file has ever been deleted from either, so no UI was removed from history either.
 
 | Determination test | Result | Evidence |
 | --- | --- | --- |
@@ -7025,12 +7059,11 @@ The evidence is exhaustive rather than sampled: the complete working tree holds 
 | View engine, template renderer or static mount in code | none | `services/customer-orders-api/app/main.py` imports only `FastAPI`, `HTTPException`, `BaseModel`, `EmailStr`, `uuid4` (lines 1–3); `services/warehouse-catalogue-api/src/server.js` mounts only `express.json()` (line 3) |
 | UI framework, bundler or CSS toolchain in a manifest | none | `services/customer-orders-api/requirements.txt` (4 runtime/test pins); `services/warehouse-catalogue-api/package.json` — `dependencies: {express: 4.21.2}`, `devDependencies: {}` |
 | Route that returns a screen | none | All 13 route handlers answer with `res.json(...)` or a returned dict/list that FastAPI serializes to JSON |
-| In-repository consumer that is a browser | none | The only clients are test harnesses: `fastapi.testclient.TestClient` (`services/customer-orders-api/tests/test_routes.py` line 4) and global `fetch` (`services/warehouse-catalogue-api/test/routes.test.js` line 11) |
+| In-repository consumer that is a browser | none | The only clients are test harnesses: `fastapi.testclient.TestClient` (`services/customer-orders-api/tests/test_routes.py` line 4), the global `fetch` in `services/warehouse-catalogue-api/test/routes.test.js` line 11, and the loopback `fetch` calls in `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — none of which renders anything |
 
 Two framework-generated HTML surfaces exist, and neither is application UI: FastAPI mounts Swagger UI at `/docs` and ReDoc at `/redoc` because `FastAPI(title="Customer Orders API")` (`app/main.py` line 5) does not override `docs_url`, and Express answers unmatched paths with its built-in `<!DOCTYPE html>` error page. Both were observed at runtime and are documented in 7.2. The repository's own README acknowledges the missing client: `services/customer-orders-api/README.md` line 13 records that the test suite "does not yet prove … a browser/storefront journey."
 
 Consequently, the remainder of this section records the absence of each required UI dimension together with the interface contract a future client would bind to, so that the specification is complete rather than silent on the topic.
-
 
 ## 7.2 Core UI Technologies
 
@@ -7042,7 +7075,7 @@ No UI technology is used. The stack is server-side HTTP only, and the boundary b
 | Templating / view engine (Jinja2, EJS, Pug, Handlebars, Mustache) | None | No template files and no renderer import in `app/main.py` or `src/server.js`; `Jinja2Templates` and `res.render` appear nowhere |
 | Static asset hosting | None | No `StaticFiles` mount in `app/main.py`; no `express.static` in `src/server.js` (the only middleware is `express.json()` at line 3) |
 | Stylesheet system (CSS, SCSS, Tailwind, Bootstrap, CSS-in-JS) | None | No `.css`/`.scss` file and no stylesheet dependency anywhere in the tree |
-| Client state / data fetching library (Redux, TanStack Query, axios, SWR) | None | No client bundle exists; the only `fetch` call is a test assertion in `test/routes.test.js` line 11 |
+| Client state / data fetching library (Redux, TanStack Query, axios, SWR) | None | No client bundle exists. The only HTTP clients in the tree are test code: the single `fetch` in `test/routes.test.js` line 11, and the readiness polls plus five loopback requests the journey test issues to its own spawned child in `test/e2e/shipment-flow.test.js` |
 | Build tooling (Vite, Webpack, esbuild, Babel, PostCSS) | None | `package.json` scripts are only `start: node src/server.js` and `test: node --test`; there is no bundler config and no lockfile |
 | HTTP server frameworks that back the API | FastAPI `0.115.6` on uvicorn `0.34.0` (Python, documented port 8000) and Express `4.21.2` (Node.js, port `process.env.PORT \|\| 3000`) | `requirements.txt` lines 1–2; `app/main.py` line 5; `package.json` line 6; `src/index.js` line 2 |
 
@@ -7054,7 +7087,6 @@ No UI technology is used. The stack is server-side HTTP only, and the boundary b
 | Express 404 page for unmatched paths | Express 4 built-in final handler | `GET /` → `404`, `content-type: text/html; charset=utf-8`, body beginning `<!DOCTYPE html><html lang="en">…<title>Error</title>` |
 
 Both surfaces are incidental infrastructure: the Swagger page is generated from the OpenAPI document described in 7.5, and the Express page is a framework fallback. Neither contains a single line authored in this repository, neither is styled by the project, and neither constitutes a product screen. They matter for two practical reasons: the Swagger page depends on third-party CDN availability, so it renders only when the browser has outbound access; and the Express page means the Node service's only non-JSON response is an error page produced for a path that does not exist.
-
 
 ## 7.3 UI Use Cases
 
@@ -7081,10 +7113,9 @@ The repository defines no UI-initiated use case. What exists is a set of 13 mach
 - **No enforced identity.** `POST /login` returns `f"token-{user['id']}"` (`app/main.py` line 38), but no route reads an `Authorization` header, and `POST /orders` and `GET /orders/{order_id}` accept any caller. A UI could render a login form, yet the session it produced would grant nothing and restrict nothing.
 - **No cart or draft state.** `POST /orders` takes a single `product_id` and `quantity` (`app/main.py` lines 17–19), so a multi-item basket has no representation.
 - **No pagination, search or filtering.** `GET /products` (`app/main.py` lines 46–48) and `GET /inventory` (`src/server.js` line 21) return the entire in-memory collection in insertion order.
-- **No cross-service journey.** Neither service calls the other — the only outbound HTTP request in the tree is `fetch` at `test/routes.test.js` line 11, addressed to its own server. A single screen spanning catalogue and fulfilment would have to orchestrate two independent services itself.
+- **No cross-service journey.** Neither service calls the other. Every outbound HTTP request in the tree belongs to the warehouse test suite and is addressed to the warehouse service itself: the `fetch` at `test/routes.test.js` line 11 against an in-process listener, and the readiness polls plus five route requests in `test/e2e/shipment-flow.test.js` against the child that suite spawns. A single screen spanning catalogue and fulfilment would have to orchestrate two independent services itself.
 
 The two services are also unrelated at the API level: the Customer Orders API models products with UUID `product_id` and a `price`, while the Warehouse Catalogue API models stock with a human-chosen `sku` and no price. No identifier, field name or route is shared, so there is no unified domain model for a UI to sit on.
-
 
 ## 7.4 UI / Backend Interaction Boundary
 
@@ -7109,6 +7140,7 @@ flowchart LR
   BROWSER["No browser client in repository<br/>(would need a separate origin)"]
   PYTEST["pytest + TestClient<br/>tests/test_routes.py"]
   NODETEST["node:test + fetch<br/>test/routes.test.js"]
+  NODEE2E["node:test spawned-process journey<br/>test/e2e/shipment-flow.test.js"]
   COA["Customer Orders API<br/>FastAPI 0.115.6 — 127.0.0.1:8000<br/>7 JSON routes"]
   WCA["Warehouse Catalogue API<br/>Express 4.21.2 — port 3000<br/>6 JSON routes"]
   SWAGGER["Swagger UI / ReDoc<br/>/docs, /redoc — framework generated"]
@@ -7116,6 +7148,7 @@ flowchart LR
   STORES["In-memory dicts and Maps<br/>lost on restart"]
   PYTEST -->|"in-process JSON"| COA
   NODETEST -->|"loopback JSON"| WCA
+  NODEE2E -->|"loopback JSON on a reserved port"| WCA
   COA -.->|"renders"| SWAGGER
   WCA -.->|"renders"| EXPRESSERR
   COA --> STORES
@@ -7124,7 +7157,7 @@ flowchart LR
   BROWSER -. "blocked: no CORS, no session, no UI bundle" .-> WCA
 ```
 
-The two request paths into the services are the two test harnesses. Everything a browser would add — an origin, a credential-bearing session, a served bundle — is outside the repository, and the missing CORS policy is what currently prevents the browser path from being opened at all.
+Every request path into the services originates in a test harness: the Python suite in-process, the warehouse health probe in-process, and the warehouse journey over loopback to a process it spawns. None of them is a browser, and none crosses from one service to the other — the journey's requests are all self-addressed, issued by the warehouse suite to the warehouse service it started. Everything a browser would add — an origin, a credential-bearing session, a served bundle — is outside the repository, and the missing CORS policy is what currently prevents the browser path from being opened at all.
 
 **Minimum additions a browser client would require at this boundary.** Each is an absent capability rather than a defect, and each is confirmed by the searches recorded above:
 
@@ -7132,7 +7165,6 @@ The two request paths into the services are the two test harnesses. Everything a
 2. A durable, shared identity mechanism, because the token at `app/main.py` line 38 is neither validated nor expiring, and orders carry no customer reference.
 3. A stable error contract, since a UI must branch on either `detail` (Python) or `error` (Node) depending on which service answered.
 4. Durability guarantees or an explicit "demo data" statement, because a restart empties every store (`app/main.py` line 6; `src/server.js` lines 5–6).
-
 
 ## 7.5 UI Schemas
 
@@ -7175,10 +7207,9 @@ No UI schema exists: there is no component library, no TypeScript or PropTypes t
 - **Error bodies are not in the OpenAPI document.** The `{detail: …}` bodies raised by `HTTPException` at `app/main.py` lines 28, 37, 54, 56, 58 and 72 are not declared as response schemas; only FastAPI's `422` is described.
 - **The only "UI" that consumes a schema** is the auto-generated Swagger UI at `/docs`, which renders the OpenAPI document at runtime. It is a developer tool, not a product screen.
 
-
 ## 7.6 Screens Required
 
-**Zero screens are required and zero screens exist.** The prompt asks for actual UI screens in the repository to be referenced; there are none to reference, and the claim rests on complete enumeration rather than on a failed search. The entire working tree outside `.git`, `__pycache__` and `.pytest_cache` is 13 files:
+**Zero screens are required and zero screens exist.** The prompt asks for actual UI screens in the repository to be referenced; there are none to reference, and the claim rests on complete enumeration rather than on a failed search. The entire working tree outside `.git`, `__pycache__` and `.pytest_cache` is 14 files:
 
 | Path | Type | Role | Renders a screen? |
 | --- | --- | --- | --- |
@@ -7195,6 +7226,7 @@ No UI schema exists: there is no component library, no TypeScript or PropTypes t
 | `services/warehouse-catalogue-api/src/index.js` | CommonJS | Binds the listener on `PORT \|\| 3000` | No |
 | `services/warehouse-catalogue-api/src/server.js` | CommonJS | Whole Express app, 6 JSON routes | No |
 | `services/warehouse-catalogue-api/test/routes.test.js` | CommonJS | 1 health-route test via `fetch` | No |
+| `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` | CommonJS | 235-line spawned-process shipment journey; spawns `src/index.js` and drives five routes over loopback | No |
 
 Two HTTP responses do return `text/html`, and neither is a screen:
 
@@ -7216,7 +7248,6 @@ Two HTTP responses do return `text/html`, and neither is a screen:
 | Shipment detail and dispatch | `GET /shipments/:id`, `POST /shipments/:id/dispatch` |
 
 Every one of these would deliver a degraded experience without API changes, for the reasons recorded in 7.3: no per-customer order history, no enforced session, no pagination, and no cross-service identifier.
-
 
 ## 7.7 User Interactions
 
@@ -7245,7 +7276,6 @@ There are no user interactions in the repository: no markup to click, no DOM, no
 - **No long-running or cancellable operation.** All 13 handlers are synchronous request/response; there is no polling endpoint, job status or event stream for a client to observe.
 - **Failure text is the only feedback channel.** There is no error code taxonomy beyond the HTTP status; a client that needs to distinguish causes must map free-text strings, and the vocabulary differs between the two services (`detail` versus `error`, 7.4).
 
-
 ## 7.8 Visual Design Considerations
 
 No visual design is defined. The repository holds no stylesheet, no design token, no brand asset and no typographic or colour decision, so there is nothing to specify beyond the two framework-default pages noted in 7.2.
@@ -7263,7 +7293,6 @@ No visual design is defined. The repository holds no stylesheet, no design token
 
 Two consequences follow for anyone who later builds a client. First, the visual layer is entirely greenfield: no existing CSS, component markup or token convention constrains it, and nothing in the repository would have to be migrated. Second, the API does not supply presentation data — catalogue records carry only a name, price and stock count — so a catalogue screen's content would be text-only until the request models in `app/main.py` lines 12–15 and `src/server.js` line 16 are extended.
 
-
 ## 7.9 References
 
 - `README.md` — parent repository self-description: metadata-only fixture with no application source, naming both submodules and their stacks.
@@ -7277,17 +7306,17 @@ Two consequences follow for anyone who later builds a client. First, the visual 
 - `services/customer-orders-api/app/__init__.py` — 0 bytes; package marker only, no views or routes.
 - `services/customer-orders-api/app/main.py` — the entire HTTP surface: `FastAPI(title="Customer Orders API")` at line 5, request models at lines 8–19, seven JSON handlers at lines 21–73, in-memory stores at line 6, unenforced login token at line 38.
 - `services/customer-orders-api/tests/test_routes.py` — the only Python consumer: `TestClient` at line 4 and `.json()` assertions, evidencing a machine client rather than a browser.
-- `services/warehouse-catalogue-api/` — the Node.js submodule's complete contents: manifest, README, `src/`, `test/`.
+- `services/warehouse-catalogue-api/` — the Node.js submodule's complete contents: manifest, README, `src/`, and `test/` with two files.
 - `services/warehouse-catalogue-api/package.json` — `private: true`, scripts `start`/`test`, single runtime dependency `express` 4.21.2, empty `devDependencies`; no view engine or bundler.
-- `services/warehouse-catalogue-api/README.md` — documents `npm start`; line 13 lists the untested journeys including inventory intake and dispatch.
+- `services/warehouse-catalogue-api/README.md` — documents `npm start`; line 13 lists the untested journeys including inventory intake and dispatch, a list the e2e file has since outgrown.
 - `services/warehouse-catalogue-api/src/` — the complete source directory (two CommonJS files).
-- `services/warehouse-catalogue-api/src/index.js` — the only listener: `PORT || 3000` and `app.listen` at lines 2–3.
+- `services/warehouse-catalogue-api/src/index.js` — the only listener: `PORT || 3000` and `app.listen` at lines 2–3; also the file the journey spawns.
 - `services/warehouse-catalogue-api/src/server.js` — the whole Express app: `express.json()` as the only middleware (line 3), `Map` stores (lines 5–6), six `res.json` handlers (lines 8–51), stored object shapes (lines 16, 33, 48–49).
-- `services/warehouse-catalogue-api/test/routes.test.js` — the only Node consumer: `node:test` plus global `fetch` against a loopback listener (line 11), evidencing a machine client.
+- `services/warehouse-catalogue-api/test/routes.test.js` — one Node consumer: `node:test` plus global `fetch` against an in-process loopback listener (line 11), evidencing a machine client.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — the richer Node consumer and the strongest available evidence that no browser is involved: it reserves a loopback port, spawns `src/index.js`, polls `/health`, issues five JSON requests and asserts on JSON bodies, rendering nothing at any point.
 - Technical Specification section `3.2 Frameworks & Libraries` — cross-referenced for the framework inventory and for its corroborating findings that no CORS policy, authentication or logging library is present in either service.
 
-Runtime observations made directly against the checked-out services (no external web sources were required): `GET /docs`, `/redoc` and `/docs/oauth2-redirect` returning `text/html`; `/openapi.json` returning an OpenAPI `3.1.0` document with six paths and five component schemas; all 13 API operations returning `application/json`; and an unmatched Express path returning `404 text/html` with Express's default error page.
-
+Runtime observations made directly against the checked-out services (no external web sources were required): `GET /docs`, `/redoc` and `/docs/oauth2-redirect` returning `text/html`; `/openapi.json` returning an OpenAPI `3.1.0` document with six paths and five component schemas; all 13 API operations returning `application/json`; an unmatched Express path returning `404 text/html` with Express's default error page; and `npm test` reporting two passing tests, both of which consume JSON only.
 
 # 8. Infrastructure
 
@@ -7311,7 +7340,7 @@ What the code *does* determine, and what the sub-sections below document, is the
 | --- | --- | --- |
 | Environment type | On-premises or a single cloud VM, operator-managed; not cloud-native, hybrid or multi-cloud | No provider configuration, IaC file, container or orchestrator descriptor in the checkout |
 | Process model | Two long-lived foreground processes, one per service; no daemon, worker, sidecar or scheduled job | `uvicorn app.main:app --host 127.0.0.1 --port 8000` (customer README line 7); `node src/index.js` (`src/index.js` lines 1–3) |
-| Host coupling | None recorded: no OS-specific branch, no shell invocation, no filesystem path constant | Sweep for `process.platform`, `sys.platform`, `os.name`, `child_process`, `subprocess` returns nothing |
+| Host coupling | None recorded: no OS-specific branch, no shell invocation, no filesystem path constant | Sweep for `process.platform`, `sys.platform`, `os.name`, `subprocess` returns nothing in product code; the only `child_process` use is the test harness's `spawn` |
 | Filesystem use | None at runtime: neither service opens, reads or writes a file or directory | Sweep for `fs`, `open(`, `writeFile`, `readFile`, `json.dump`, `mkdir` returns nothing in product code |
 | Privileges | A port and read access to the source tree; no root-owned path, capability, service account or elevation step is declared | No path constant or privileged call in either source file |
 
@@ -7337,7 +7366,7 @@ The derived sizing that follows from those measurements plus the measured depend
 | --- | --- | --- |
 | Compute | 1 shared vCPU | Both processes are idle between requests; uvicorn runs a single worker (`--workers` defaults to `$WEB_CONCURRENCY` or 1) and Node saturates one event loop |
 | Memory | 1 GiB RAM; 512 MiB is the absolute floor | ≈105 MiB combined RSS at idle plus interpreter and page cache; dependency installation peaks above steady-state need |
-| Disk | 1 GiB total, of which ≈30 MB is dependencies | Python set installs 22,296 KB across 19 distributions; npm install adds 5 MB across 69 packages; application source is 226 lines |
+| Disk | 1 GiB total, of which ≈30 MB is dependencies | Python set installs 22,296 KB across 19 distributions; npm install adds 5 MB across 69 packages; application source is 461 lines |
 | Network | One inbound TCP port per service; outbound only during installation | Bind sites above; no outbound call exists at runtime |
 
 Two cautions belong with those numbers. First, they are a floor and not a capacity plan: both stores grow without eviction and nothing measures them, so the first symptom of exhaustion is process death (§6.5.3.5). Second, the Python install is not a runtime-only set — `requirements.txt` mixes the server with the test stack (`pytest==8.3.4` and `httpx==0.28.1` at lines 3–4), so every production install carries test tooling, whereas `package.json` line 7 declares an empty `devDependencies` and installs identically either way.
@@ -7347,14 +7376,15 @@ Two cautions belong with those numbers. First, they are a floor and not a capaci
 | Direction | Requirement | Evidence |
 | --- | --- | --- |
 | Inbound | One TCP port per service; plain HTTP with no TLS, proxy, gateway or CORS layer | Bind sites above; no certificate, proxy configuration or `cors` middleware anywhere |
-| Outbound at runtime | None. Neither service holds an HTTP client; the only outbound call in the checkout is the warehouse test probing its own listener | No `requests`, `urllib`, `axios` or `node-fetch`; `fetch` appears once, in `test/routes.test.js` line 11 |
+| Outbound at runtime | None. Neither service holds an HTTP client, and every outbound call in the checkout belongs to the warehouse test suite and addresses the warehouse service itself | No `requests`, `urllib`, `axios` or `node-fetch` in product code; `fetch` appears only in `test/routes.test.js` line 11 and in the journey's readiness polls and five loopback requests (`test/e2e/shipment-flow.test.js`) |
 | Outbound at install time | HTTPS to PyPI, the npm registry and the two GitHub submodule URLs | `requirements.txt` lines 1–4; `package.json` line 6; `.gitmodules` lines 3 and 6 |
+| Loopback sockets opened by tests | Three, all closed after use: the health probe's ephemeral port, the journey's reservation probe, and the port the spawned child binds | `test/routes.test.js` line 8; `test/e2e/shipment-flow.test.js` lines 27–40 |
 
 **Compliance and regulatory requirements.** None is declared, and none could be certified from this checkout.
 
 | Compliance artefact | Status | Consequence |
 | --- | --- | --- |
-| Licence or distribution terms | Absent: no `LICENSE`, `COPYING` or `NOTICE` among the 13 tracked files | No terms attach to hosting or redistributing the code |
+| Licence or distribution terms | Absent: no `LICENSE`, `COPYING` or `NOTICE` among the 14 tracked files | No terms attach to hosting or redistributing the code |
 | Data classification, retention or residency policy | Absent | Nothing constrains where the data may live or how long it is kept |
 | Audit trail or access record | Absent (§6.4.3.5) | No control can be evidenced to an auditor from the system's own output |
 | Transport security | Absent: plain HTTP on both binds | Traffic, including submitted passwords, crosses the network in clear text |
@@ -7395,7 +7425,7 @@ Three properties of that surface matter operationally.
 | --- | --- | --- |
 | Named environments (dev, staging, production) | None | No environment file and no `NODE_ENV` assignment anywhere; the only `process.env` read in the checkout is `PORT` |
 | Per-environment configuration | None | One variable, with no per-environment value recorded |
-| Promotion mechanism | None | No pipeline, no artefact, no release branch or tag; each child repository holds a single commit (`04259f8`, `f9f72d1`) |
+| Promotion mechanism | None | No pipeline, no artefact, no release branch or tag. The customer repository holds a single commit (`04259f8`) and the warehouse repository four (`5f61e29` is its head), so the warehouse child already demonstrates the only promotion primitive available: moving the parent gitlink |
 | Environment isolation | None | Two environments on one host would collide on port 3000 unless `PORT` is set |
 
 Promotion as delivered is a manual repeat: clone the parent with `--recurse-submodules`, install dependencies, run the launch commands on the next host. The derived minimum is a three-stage path — developer workstation, shared staging, production — in which the promoted object is a versioned artefact rather than a checkout, and in which staging differs from production only in bind address, host name and, once they exist, credentials. §8.5.2 states the same path as a pipeline and §8.7.3 draws it.
@@ -7413,7 +7443,6 @@ Promotion as delivered is a manual repeat: clone the parent with `--recurse-subm
 
 Because there is no durable tier, a backup plan has nothing to snapshot: after a restart the only recoverable records are those an external caller retained, and for orders and shipments even that is limited to identifiers the client already holds. This is the same finding §6.5.3.4 records as an SLA statement and §6.5.4 as a runbook constraint, stated here as the disaster-recovery position. Any deployment that introduces persistence must add the snapshot schedule, retention rule and — decisively — a tested restore procedure, none of which the checkout contains; it must also decide record lifetime, since nothing in either service ever deletes a record.
 
-
 ## 8.2 Cloud Services
 
 **Determination.** The system uses no cloud service, and the code requires none. This is not a policy recorded in a document; it is what the dependency graph and the sources prove.
@@ -7426,14 +7455,14 @@ Because there is no durable tier, a backup plan has nothing to snapshot: after a
 | Identity provider | Not referenced | No OIDC or SAML client; the token minted at `app/main.py` line 38 is never validated |
 | CDN, DNS, e-mail, SMS, broker | Not referenced | No outbound call exists anywhere on the runtime path |
 
-**Provider selection and justification.** No selection can be stated, because the repository makes none. The only remote dependencies the checkout touches are build- and install-time third-party services rather than the system's own infrastructure: GitHub over HTTPS for the two submodule clones (`.gitmodules` lines 3 and 6), PyPI for four pinned distributions, and the npm registry for one pinned package. Both services are provider-neutral to the point that the complete placement requirement is "any host with a Python 3.9–3.12 interpreter, a Node.js 20-or-later runtime and one free TCP port per service" (§3.6 derives those bounds from the pins). That neutrality is the operative finding: nothing in the code must change to run on a virtual machine, a platform buildpack or bare metal, and equally nothing in the code helps an operator choose between them.
+**Provider selection and justification.** No selection can be stated, because the repository makes none. The only remote dependencies the checkout touches are build- and install-time third-party services rather than the system's own infrastructure: GitHub over HTTPS for the two submodule clones (`.gitmodules` lines 3 and 6), PyPI for four pinned distributions, and the npm registry for one pinned package. Both services are provider-neutral to the point that the complete placement requirement is "any host with a Python 3.9–3.12 interpreter, a Node.js 20.3-or-later runtime and one free TCP port per service" (§3.6 derives those bounds from the pins and from the harness APIs the journey test uses). That neutrality is the operative finding: nothing in the code must change to run on a virtual machine, a platform buildpack or bare metal, and equally nothing in the code helps an operator choose between them.
 
 **Core services required.** The requirement set contains runtimes and package managers only; it contains no cloud service.
 
 | Requirement | Version basis | Why needed |
 | --- | --- | --- |
 | Python interpreter | 3.9–3.12 | `uvicorn==0.34.0` requires ≥3.9; FastAPI 0.115.6 classifies through 3.12 |
-| Node.js runtime | ≥20 recommended, ≥18 minimum | `node --test` is the `test` script; the warehouse suite uses a global `fetch` |
+| Node.js runtime | ≥20.3 for the delivered suites; ≥18 minimum | `node --test` is the `test` script, the suite uses a global `fetch`, and the journey test needs `AbortSignal.any` |
 | pip and npm | Not declared | The only dependency installation mechanisms; no lockfile is committed |
 | git | Not declared | Resolves the two submodule pins at the analysed commits |
 | One TCP listener per service | `src/index.js` line 2; customer README line 7 | The services' only interface is inbound HTTP |
@@ -7481,8 +7510,7 @@ A complete deployment therefore costs roughly **$5–13 per month**, or nothing 
 | Patching and image currency | Base OS image only | Interpreter and package updates; no lockfile pins the transitive tree |
 | Audit and compliance evidence | Provider API logs are irrelevant — the system calls no provider API | Application-level access records, which do not exist (§6.4.3.5) |
 
-Two compliance consequences follow directly. Data residency is undefined because no region concept exists and records never leave process memory, so residency can only be asserted about the host the operator chooses. And the absence of a licence file among the 13 tracked files means no distribution terms attach to the code; hosting it under any governance regime requires the operator to establish provenance separately.
-
+Two compliance consequences follow directly. Data residency is undefined because no region concept exists and records never leave process memory, so residency can only be asserted about the host the operator chooses. And the absence of a licence file among the 14 tracked files means no distribution terms attach to the code; hosting it under any governance regime requires the operator to establish provenance separately.
 
 ## 8.3 Containerization
 
@@ -7505,7 +7533,7 @@ The reason is structural rather than accidental. The deployable unit is a source
 | Service | Derived base image | Basis |
 | --- | --- | --- |
 | Customer Orders API | `python:3.12-slim` | Inside the supported 3.9–3.12 band; every dependency resolves as a published wheel, so no compiler toolchain and no multi-stage builder is needed |
-| Warehouse Catalogue API | `node:22-slim` | Node ≥20 is required for `node --test`; the dependency tree is pure JavaScript, so `npm install` needs no build tools |
+| Warehouse Catalogue API | `node:22-slim` | Node ≥20.3 is required for `node --test` and `AbortSignal.any`; the dependency tree is pure JavaScript, so `npm install` needs no build tools |
 
 Single-stage builds suffice in both cases because neither service compiles anything; a builder stage would move files without transforming them. Both images are viable on x86-64 and arm64: the aarch64 wheel set for the Python pins resolves completely, including the one native component (`pydantic_core`).
 
@@ -7516,14 +7544,14 @@ Single-stage builds suffice in both cases because neither service compiles anyth
 | Customer Orders API | `uvicorn app.main:app --host 127.0.0.1 --port 8000` (README line 7) | `uvicorn app.main:app --host 0.0.0.0 --port 8000` | Loopback inside a container is reachable only from that container, so the published port would refuse every connection while an in-container probe reported success |
 | Warehouse Catalogue API | `npm start` (README line 7) | `node src/index.js` with `PORT` set | `npm start` runs `node src/server.js` (`package.json` line 5), which only exports the app and never calls `listen`; verified to exit 0 without serving |
 
-The loopback case deserves emphasis because it fails silently in the shape most health checks take: the process is up, the interpreter throws no error, and a probe executed inside the container returns 200 from a mapped port that answers nothing. The same trap applies to a non-numeric `PORT` on the warehouse image, which binds a Unix socket rather than a TCP port (§8.1.2).
+The loopback case deserves emphasis because it fails silently in the shape most health checks take: the process is up, the interpreter throws no error, and a probe executed inside the container returns 200 from a mapped port that answers nothing. The same trap applies to a non-numeric `PORT` on the warehouse image, which binds a Unix socket rather than a TCP port (§8.1.2). The second row also has a working precedent: `test/e2e/shipment-flow.test.js` starts the service exactly the way an image must, with `node src/index.js` and `PORT` supplied.
 
-**Image versioning (derived).** No tag, release or changelog exists in either child repository — each history holds a single commit — so the only version identity the system has is the gitlink pair the parent pins.
+**Image versioning (derived).** No tag, release or changelog exists in either child repository — the customer child holds a single commit and the warehouse child four — so the only version identity the system has is the gitlink pair the parent pins.
 
 | Version element | Available today | Derived practice |
 | --- | --- | --- |
 | Application version | None: `package.json` line 3 declares `1.0.0` for the warehouse service only; the Python service declares no version | Treat the child commit as the version |
-| Immutable reference | Child commits `04259f8` and `f9f72d1`, recorded as `160000` gitlinks in the parent tree | Tag images with the child short SHA, optionally suffixed with the parent commit `395c1ce` |
+| Immutable reference | Child commits `04259f8` and `5f61e29`, recorded as `160000` gitlinks in the parent tree | Tag images with the child short SHA, optionally suffixed with the parent commit `aa4d03b` |
 | Dependency identity | Direct pins only; transitive versions float (a fresh install resolved `starlette 0.41.3`, `pydantic 2.14.4`, `anyio 4.16.0`) | Record the resolved set in the image, or pin it first; an image built twice from one commit need not be identical today |
 | Mutable tag | None in use | Never publish `latest` alone; nothing in the repository records which release it denotes |
 
@@ -7535,10 +7563,11 @@ The loopback case deserves emphasis because it fails silently in the shape most 
 | `pip install --no-cache-dir --only-binary :all:` | Applies | All 19 distributions resolve as wheels; image stays near the 23 MB dependency footprint instead of pulling build tooling |
 | `npm ci` for a reproducible install | Blocked | It requires a committed `package-lock.json`, which does not exist; the image must use `npm install` or generate and commit a lockfile first |
 | Exclude the test stack from the runtime image | Blocked without a new manifest | `requirements.txt` lines 3–4 pin `pytest` and `httpx` alongside the server; no `requirements-dev.txt` exists to split them |
+| Exclude the Node test files from the runtime image | Optional, and safe | Both files live under `test/`, which nothing at runtime requires; `npm test` in the image would then have nothing to run, so keep them in a test-specific layer or stage |
 | Author a `.dockerignore` | Required before the first build | None exists and `.gitignore` excludes only `.DS_Store`, so a `COPY . .` would carry `node_modules`, `__pycache__` and `.pytest_cache` into the context |
 | Multi-stage build | No benefit | Neither service compiles, so there is nothing for a builder stage to produce |
 
-Image size will be dominated by the base images, not by the applications: the two dependency sets measure 22,296 KB and 5 MB, and the source is 226 lines.
+Image size will be dominated by the base images, not by the applications: the two dependency sets measure 22,296 KB and 5 MB, and the source is 461 lines.
 
 **Security scanning requirements (derived).** No scanning exists, because no pipeline and no image exist (§8.5). Introducing images creates four requirements the checkout does not satisfy.
 
@@ -7549,7 +7578,6 @@ Image size will be dominated by the base images, not by the applications: the tw
 
 **What containers do not fix.** An image restart is indistinguishable from a process restart: module-level stores are rebuilt empty (`app/main.py` line 6; `src/server.js` lines 5–6), so containerisation converts a durability problem into a slightly more reproducible instance of the same durability problem. No volume helps, because nothing is ever written. Persistence, not packaging, is the change that would make this system container-native.
 
-
 ## 8.4 Orchestration
 
 **Determination.** The system requires no orchestration and has none. Nothing schedules, restarts, load-balances, scales or health-gates either service, and no orchestrator descriptor of any kind exists.
@@ -7559,8 +7587,8 @@ Image size will be dominated by the base images, not by the applications: the tw
 | Cluster manifests (Deployment, Service, StatefulSet, Ingress) | Absent | No `*.yaml` or `*.yml` file anywhere in the checkout |
 | Host-level process management (systemd unit, `supervisord.conf`, `Procfile`, pm2) | Absent | No unit, config or process-manager file |
 | Task or service definitions for a managed platform (ECS, Cloud Run, App Runner) | Absent | No provider template or SDK reference |
-| Health-gate consumer | Absent | `/health` exists on both services and nothing reads it; no probe interval, threshold or restart policy is defined |
-| Daemonisation | Absent | Both entry points are foreground processes (`uvicorn app.main:app …`; `node src/index.js`), and `listen(` appears only at `src/index.js` line 3 and `test/routes.test.js` line 8 |
+| Health-gate consumer | Absent | `/health` exists on both services and nothing reads it in production; no probe interval, threshold or restart policy is defined |
+| Daemonisation | Absent | Both entry points are foreground processes (`uvicorn app.main:app …`; `node src/index.js`). `listen(` appears at `src/index.js` line 3 in product code, at `test/routes.test.js` line 8 for the in-process probe, and at `test/e2e/shipment-flow.test.js` lines 30 and 36, where a `net` probe reserves a port and a `spawn` starts the entry point |
 
 **Orchestration platform selection (derived).** No platform is selected in the repository. The constraints that would decide one are nevertheless clear: two independent single-process deployments, no service-to-service traffic, no shared volume that could be mounted, and a replica ceiling of one per service. A plain container runtime with a restart policy satisfies every requirement; a cluster scheduler adds no capability while the replica count must remain at one.
 
@@ -7572,7 +7600,7 @@ Image size will be dominated by the base images, not by the applications: the tw
 | Configuration and secret objects | None needed | The only configuration variable is `PORT` (`src/index.js` line 2); no secret is read |
 | Persistent volumes | None usable | Nothing is written to disk, so a volume would mount an unused directory |
 | Service, ingress and proxy objects | None | No TLS, CORS, rate limit or path routing is configured in either service (§6.4) |
-| Liveness and readiness probes | Routes exist, consumer absent | `GET /health` returns a constant on both services; a scheduler probe would be its first consumer (§6.5.3.1) |
+| Liveness and readiness probes | Routes exist, consumer absent | `GET /health` returns a constant on both services; a scheduler probe would be its first production consumer (§6.5.3.1) |
 | Replica count | Must be 1 | Stores are per-process, so replicas diverge; `SHP-1` is regenerated per process (`src/server.js` line 32) |
 
 The defining capability of an orchestrator is scheduling N replicas behind one address. That is precisely the configuration this system cannot survive, so orchestration here could only mean supervision and placement — never scale.
@@ -7606,10 +7634,9 @@ Three policy cautions follow from the code and are not optional refinements.
 
 - **A memory limit converts slow growth into abrupt data loss.** Both stores grow without eviction and nothing measures them, so an OOM kill is the first signal of a leak and it destroys the dataset at the same moment (§6.5.3.5).
 - **Only liveness is meaningful.** The health handler reads no store, so a readiness probe cannot gate on data and would give a false assurance of a warm, correct instance.
-- **Termination behaviour differs by service.** uvicorn shuts down gracefully on `SIGTERM` — verified, logging `Shutting down`, `Application shutdown complete` and `Finished server process` — while the Node service registers no signal handler, so in-flight requests are dropped on termination. Any grace period must be long enough for the Python service's shutdown and will not save the Node service's open requests.
+- **Termination behaviour differs by service.** uvicorn shuts down gracefully on `SIGTERM` — verified, logging `Shutting down`, `Application shutdown complete` and `Finished server process` — while the Node service registers no signal handler, so in-flight requests are dropped on termination. Any grace period must be long enough for the Python service's shutdown and will not save the Node service's open requests. The journey test relies on exactly this behaviour when it ends its child with `SIGTERM` and escalates to `SIGKILL` after 5 s.
 
 **Restart policy (derived).** A supervisor restart is the only recovery action the system supports, and it is also the most destructive. `restart: always` on either service converts every transient failure into permanent data loss, without raising any signal that the loss occurred — because the probe returns green afterwards. The derived policy is therefore a supervised restart with a pre-restart confirmation of data impact (§6.5.4.3), an out-of-band note of what was lost, and an explicit rejection of orchestration-level crash-loop behaviour: a service that exits immediately (as `npm start` does, `package.json` line 5) would be restarted indefinitely by a fault-tolerant scheduler with no operator ever seeing it.
-
 
 ## 8.5 CI/CD Pipeline
 
@@ -7621,7 +7648,7 @@ Three policy cautions follow from the code and are not optional refinements.
 | Local automation hooks | Absent | `.git/hooks` contains only the samples Git ships; no committed hook, `pre-commit` config or `Makefile` |
 | Build artefact or registry | Absent | No image, archive or package is produced (§8.5.1) |
 | Deployment automation | Absent | No script, no target definition, no credential or environment reference |
-| Release artefact | Absent | Neither child repository holds a tag, and each history contains exactly one commit |
+| Release artefact | Absent | Neither child repository holds a tag; the customer history holds one commit and the warehouse child four |
 
 The absence is deliberate in the fixture's terms: the parent README describes a metadata-only scan target (line 3), and §3.6 records delivery automation as omitted rather than unfinished. What remains is a five-command manual workflow — `pip install -r requirements.txt`, `uvicorn app.main:app --host 127.0.0.1 --port 8000`, `pytest -q`, `npm install`, `npm test` — plus the warehouse launch command that the README gets wrong.
 
@@ -7632,7 +7659,7 @@ The absence is deliberate in the fixture's terms: the parent README describes a 
 | Event that would normally trigger a build | Status | Consequence |
 | --- | --- | --- |
 | Push to a child repository | No trigger | A change to either service is verified only if someone runs the suites by hand |
-| Push changing the parent gitlink pin | No trigger | Re-pinning a child commit redefines the whole system and is unverified |
+| Push changing the parent gitlink pin | No trigger | Re-pinning a child commit redefines the whole system and is unverified — as happened three times as the warehouse child advanced to `5f61e29` |
 | Pull request or merge | No trigger | No required check can be configured because no check exists |
 | Tag or release creation | No trigger | No tag has ever been created (`git tag` returns none in all three repositories) |
 | Scheduled or manual CI job | No trigger | There is no job to schedule |
@@ -7642,7 +7669,7 @@ The absence is deliberate in the fixture's terms: the parent README describes a 
 | Requirement | Value verified here | Basis |
 | --- | --- | --- |
 | Python | 3.12.3, with pip | `uvicorn==0.34.0` requires ≥3.9; the pins install and pass here |
-| Node.js and npm | Node 22.23.5, npm 11.21.3 | `node --test` is the test runner; global `fetch` is used by the suite |
+| Node.js and npm | Node 22.23.5, npm 11.21.3 | `node --test` is the test runner; global `fetch` and `AbortSignal.any` are used by the suites, the latter setting a 20.3 floor |
 | Network egress | PyPI, npm registry, GitHub over HTTPS | The only external access needed: dependency resolution and submodule clone |
 | Package cache or lockfile | Neither exists | Every run resolves the transitive tree afresh |
 | Container or matrix support | None defined | No image is published for the build, and no matrix or caching configuration exists |
@@ -7653,7 +7680,7 @@ The absence is deliberate in the fixture's terms: the parent README describes a 
 | --- | --- | --- | --- |
 | `requirements.txt` | 4 exact pins (`fastapi`, `uvicorn`, `pytest`, `httpx`) | 19 distributions, 22,296 KB; transitive versions floated to `starlette 0.41.3`, `pydantic 2.14.4`, `anyio 4.16.0`, `certifi 2026.11.20` | No — nothing pins the 15 transitive distributions |
 | `package.json` | 1 exact pin (`express` 4.21.2), empty `devDependencies` (line 7) | 69 packages, 5 MB | No — no `package-lock.json` is committed, and `.gitignore` does not exclude one |
-| `.gitmodules` + gitlinks | Child commits `04259f8`, `f9f72d1` | Exact trees, 5 files each | Yes — the only reproducible layer in the system |
+| `.gitmodules` + gitlinks | Child commits `04259f8`, `5f61e29` | Exact trees: 6 files in the warehouse child, 5 in the customer child | Yes — the only reproducible layer in the system |
 
 Two operational consequences are already visible. `npm test` on a fresh clone fails with `Cannot find module 'express'` and zero passing tests until `npm install` runs, so any gate must install first. And because `requirements.txt` mixes runtime and test packages (lines 3–4), a build cannot exclude test tooling from a production artefact without a new manifest.
 
@@ -7667,19 +7694,19 @@ Two operational consequences are already visible. `npm test` on a fresh clone fa
 | Source archive or bundle | Not produced | No `Makefile`, script or pipeline step creates one |
 | What is actually distributed | The commit itself, plus a resolved dependency set | Clone with `--recurse-submodules` at the pinned commits, then install |
 
-**Quality gates.** The checkout contains five automated tests and no static analysis of any kind.
+**Quality gates.** The checkout contains six automated tests and no static analysis of any kind.
 
 | Gate | Status | Evidence |
 | --- | --- | --- |
 | Unit/route tests, Python | Present: 4 tests, all passing in 0.19 s | `python3 -m pytest -q`; `tests/test_routes.py` (26 lines) |
-| Unit/route tests, Node | Present: 1 test, passing in 0.18 s | `npm test` → `node --test`; `test/routes.test.js` (17 lines), health only |
+| Unit/route and journey tests, Node | Present: 2 tests in 2 files, passing in about 0.28 s in total (journey ≈0.18 s, health probe ≈0.04 s) | `npm test` → `node --test`; `test/routes.test.js` (17 lines, health only) and `test/e2e/shipment-flow.test.js` (235 lines, spawned-process journey) |
 | Coverage measurement | Absent | No coverage tool, config or threshold; nothing reports a percentage |
 | Lint, format, type check | Absent | No ESLint, Prettier, Ruff, Black, flake8, mypy or `pyproject.toml` configuration |
 | Dependency or licence audit | Absent | No `npm audit`, `pip-audit` or licence check in any script or file |
 | Security scanning | Absent | No scanner configuration and no artefact to scan |
 | Enforcement | Absent | Nothing prevents a failing change from landing; the suites are advisory |
 
-The derived build pipeline is five stages, and the commands are the ones verified here: restore (`pip install -r requirements.txt`; `npm install`), test (`pytest -q`; `npm test`), package (build one image per service per §8.3), scan (base image and resolved dependency set), publish (tag by child commit). The first stage must precede the second for the Node service, and the second must run before anything is allowed to publish — which is the entire gate today.
+The derived build pipeline is five stages, and the commands are the ones verified here: restore (`pip install -r requirements.txt`; `npm install`), test (`pytest -q`; `npm test`), package (build one image per service per §8.3), scan (base image and resolved dependency set), publish (tag by child commit). The first stage must precede the second for the Node service, and the second must run before anything is allowed to publish — which is the entire gate today. The journey adds one environmental precondition a pipeline must not break: the runner must permit loopback binding and process spawning, and must leave enough time for a 10 s readiness budget plus teardown.
 
 ### 8.5.2 Deployment Pipeline
 
@@ -7706,7 +7733,7 @@ Because the only configuration is `PORT`, staging and production differ by nothi
 
 | Rollback element | Status | Consequence |
 | --- | --- | --- |
-| Previous release to revert to | None: each child repository holds exactly one commit (`git rev-list --count HEAD` = 1) and no tag | The prior revision of a service exists only if the operator recorded it before changing the pin |
+| Previous release to revert to | None as an artefact: neither child repository holds a tag, the customer child has exactly one commit (`git rev-list --count HEAD` = 1) and the warehouse child four | A prior revision of the warehouse service does exist in its own history, so an operator who recorded the earlier pin can return to it; for the customer service a prior revision exists only if it was recorded before the pin changed |
 | Rollback unit | The parent gitlink pin | Reverting means moving the submodule pointer and re-checking-out, not swapping an artefact |
 | Execution | Manual only | `git submodule update` at the prior pin, then reinstall and restart |
 | Data effect | Total loss, in both directions | The forward deploy and the rollback each start from empty stores |
@@ -7721,6 +7748,7 @@ Because the only configuration is `PORT`, staging and production differ by nothi
 | Startup log, warehouse | `warehouse API listening on <port>` | `npm start` used instead of `node src/index.js`, which exits 0 without listening |
 | Bind address | Listener reachable from the client's network | uvicorn started without `--host 0.0.0.0`, leaving a loopback-only listener |
 | Data path smoke | `POST /products` then `GET /products` returns the record | A store that cannot accept writes (it also pollutes state, since nothing deletes) |
+| Warehouse journey smoke | `npm test` reports two passing tests | A broken bind, a slow start or a broken success path on any of five routes — the cheapest available end-to-end check |
 
 The third and fourth checks exist because the documented commands fail in ways that look healthy from inside the process: `npm start` exits without listening, a non-numeric `PORT` binds a Unix socket rather than TCP, and the README's `127.0.0.1` bind is invisible to any client off the host.
 
@@ -7730,12 +7758,11 @@ The third and fourth checks exist because the documented commands fail in ways t
 | --- | --- | --- |
 | Version identity | Warehouse service only: `package.json` line 3 declares `1.0.0`; the Python service declares no version | No tag, changelog or release note in any repository |
 | Approval or change control | None | No `CODEOWNERS`, no review template, no protected-branch artefact |
-| Change log | None | Single-commit histories; no `CHANGELOG` file |
+| Change log | None | No `CHANGELOG` file; the warehouse child's four commits are the only history |
 | Deprecation or support policy | None | No policy, no supported-version statement |
 | Record of what shipped | Absent unless kept outside the repository | Neither image, lockfile nor artefact metadata exists |
 
 The derived minimum is a release record per deployment naming the parent commit, both child commits, the resolved dependency versions and the host that ran it — because none of that is recoverable afterwards from the running process.
-
 
 ## 8.6 Infrastructure Monitoring
 
@@ -7767,7 +7794,7 @@ Measured baselines to alert against are available for the first time in this spe
 | Performance dimension | Available today | Missing instrumentation | Derived metric |
 | --- | --- | --- | --- |
 | Throughput per service | Python only, by counting access lines | Any counter in either service | `http_requests_total` by route and status |
-| Latency | Nothing: no clock read, no duration field in the access line | A timer around the handler | `http_request_duration_seconds` histogram |
+| Latency | Nothing in product code: no clock read, no duration field in the access line. The only durations produced anywhere are the test runner's per-test timings | A timer around the handler | `http_request_duration_seconds` histogram |
 | In-flight work | Nothing | A gauge at middleware | In-flight requests per service |
 | Concurrency ceilings | Structural only: uvicorn one worker, Node one event loop | Pool depth and queue length | Worker-pool and event-loop saturation |
 | Connection behaviour | Platform defaults: uvicorn keep-alive 5 s (`--timeout-keep-alive`); Node `requestTimeout` 300 s, `keepAliveTimeout` 5 s | No configured timeout in code | Open-connection gauge; timeout counters |
@@ -7800,15 +7827,14 @@ One cost control must be explicitly ruled out. Idle shut-down or stop/start sche
 
 | Audit question | Answerable today | From what |
 | --- | --- | --- |
-| What code was running? | Yes, if the pin was recorded | Child commits `04259f8` and `f9f72d1`; nothing on the running process reports them |
+| What code was running? | Yes, if the pin was recorded | Child commits `04259f8` and `5f61e29`; nothing on the running process reports them |
 | Which dependencies were installed? | Only if captured at install time | Transitive versions float, so the manifest does not answer it |
 | Who accessed or changed a record, and when? | No | No authentication, no timestamp, no audit log (§6.4.3.5) |
 | Was data retained or deleted per policy? | No policy exists and nothing is ever deleted | No retention rule, no deletion path |
 | Where did the data reside? | Only as "the host the operator chose" | No region, residency or provider concept exists |
 | What happened during an incident? | Not from system output | No timeline evidence; post-mortems are reconstructed from memory (§6.5.4.4) |
 
-The derived minimum for any deployment that must evidence compliance is a durable, append-only log destination with a retention rule, a request identifier that ties a change to a caller, and a periodic attestation that records the two child commits, the resolved dependency inventory and the results of the five automated tests. Each of those depends on instrumentation that does not exist; none of them is a configuration change to a monitoring platform, because no platform is deployed.
-
+The derived minimum for any deployment that must evidence compliance is a durable, append-only log destination with a retention rule, a request identifier that ties a change to a caller, and a periodic attestation that records the two child commits, the resolved dependency inventory and the results of the six automated tests. Each of those depends on instrumentation that does not exist; none of them is a configuration change to a monitoring platform, because no platform is deployed.
 
 ## 8.7 Required Diagrams
 
@@ -7869,7 +7895,7 @@ flowchart TB
 
 ```mermaid
 flowchart TD
-  CLONE["git clone --recurse-submodules<br/>pins 04259f8 and f9f72d1"] --> PIP["pip install -r requirements.txt"]
+  CLONE["git clone --recurse-submodules<br/>pins 04259f8 and 5f61e29"] --> PIP["pip install -r requirements.txt"]
   CLONE --> NPM["npm install"]
   PIP --> START1["uvicorn app.main:app<br/>--host 127.0.0.1 --port 8000"]
   NPM --> ENTRY{"Which entry point"}
@@ -7885,7 +7911,7 @@ flowchart TD
   DIAG -->|"refused while process runs"| BIND["Loopback bind, or non-numeric<br/>PORT bound to a Unix socket"]
 ```
 
-**What it encodes.** The deployment has no gate, so validation is the probe itself; the record step is the only durable evidence of what was deployed, and it is a manual act. The three diagnosis exits match three verified behaviours: the missing `express` failure on a fresh clone, the `npm start` exit without a listener, and the Unix-socket fallback for a malformed `PORT`.
+**What it encodes.** The deployment has no gate, so validation is the probe itself; the record step is the only durable evidence of what was deployed, and it is a manual act. The three diagnosis exits match three verified behaviours: the missing `express` failure on a fresh clone, the `npm start` exit without a listener, and the Unix-socket fallback for a malformed `PORT`. The one automated check the workflow could borrow is the warehouse suite's own journey, which performs the same sequence — spawn the entry point with `PORT`, poll `/health`, then exercise five routes — inside a single `npm test` run.
 
 **What it deliberately omits.** No build, publish, approval or rollback node — the workflow has none. Rollback is not drawn because there is no prior artefact to return to (§8.5.2).
 
@@ -7948,7 +7974,6 @@ flowchart TB
 
 **What it deliberately omits.** No DNS record, ingress rule, certificate, NAT path or egress gateway is drawn, because none exists; runtime egress is not needed by either service (§8.1.1).
 
-
 ## 8.8 Maintenance Procedures
 
 **Determination.** No maintenance procedure, schedule, owner or service-level record exists. The two child READMEs carry a `## Run` and a `## Existing tests` section — install, launch and test commands, nothing more — and incident procedures are covered in §6.5.4.3, which owns the runbook design. What follows is the derived maintenance set for the delivered system: each task is stated with the mechanism the repository does provide, and each is bounded by the one property that governs all maintenance here — that every restart discards the entire dataset.
@@ -7957,10 +7982,10 @@ flowchart TB
 | --- | --- | --- | --- |
 | Dependency refresh (Python) | `pip install -r requirements.txt`, four exact pins, no lockfile | On any advisory affecting a pinned or resolved version | Transitive versions change silently — a fresh install resolved `starlette 0.41.3`, `pydantic 2.14.4`, `anyio 4.16.0` |
 | Dependency refresh (Node) | `npm install`, one exact pin, no lockfile | Same trigger | 69 packages re-resolve on every install; `npm test` fails until the install runs |
-| Interpreter and runtime upgrades | None declared: no `engines`, no `.python-version`, no `.nvmrc` | When the pin band moves, Python 3.9–3.12 or Node ≥ 20 (§3.6) | An upgraded runtime is untested until the five tests are rerun by hand |
-| Source update | Move the parent gitlink and re-checkout the child | Whenever a child commit lands | Rollback needs a recorded prior pin, since each child has one commit and no tag |
+| Interpreter and runtime upgrades | None declared: no `engines`, no `.python-version`, no `.nvmrc` | When the pin band moves, Python 3.9–3.12 or Node ≥ 20.3 (§3.6) | An upgraded runtime is untested until the six tests are rerun by hand |
+| Source update | Move the parent gitlink and re-checkout the child | Whenever a child commit lands | Rollback needs a recorded prior pin: the customer child has one commit and the warehouse child four, and no repository carries a tag, so a prior revision exists only if it was recorded — as the three warehouse advances to `5f61e29` demonstrate |
 | Restart under supervision | External supervisor only; nothing in the repository restarts a process | After any incident or deployment | Total data loss; the probe returns green afterwards and records nothing |
-| Test execution | `pytest -q` (4 tests), `npm test` (1 test) | Before and after every change | Five route assertions cover neither workflow nor boundary behaviour (child README line 13 in each) |
+| Test execution | `pytest -q` (4 tests), `npm test` (2 tests: health probe and shipment journey) | Before and after every change | Ten route assertions cover the warehouse success path and four customer routes, but no rejection path on either service and no purchase journey (child README line 13 in each) |
 | Capacity review | Measured baselines only: 42.5 MiB and 62.3 MiB RSS | Periodic manual check against host tooling | No in-process gauge exists, so growth is invisible until an OOM kill destroys the data |
 | Configuration audit | One variable, `PORT` | At every deployment | A non-numeric value binds a Unix socket instead of a TCP port |
 | Certificate renewal | Not applicable today | — | No TLS endpoint exists; once one is added, renewal becomes a new maintenance obligation |
@@ -7973,7 +7998,6 @@ flowchart TB
 | Patch the host or runtime | Requires a process restart | The patch and the data loss are the same operation |
 
 Three consequences follow for whoever maintains this system. Dependency refresh is the only task with a real defect surface, and it is also the least observable: with no lockfile, a rebuild of one commit can ship a different transitive tree, so the effective change record is the resolved version list captured at install time rather than the manifest. Upgrade testing is entirely manual, because the suites run only when a human runs them (§8.5.1). And every maintenance window must be treated as a data-reset window: the correct procedure is to announce the loss before restarting, not to discover it afterwards — the same ordering §6.5.4.3 requires of incident recovery.
-
 
 ## 8.9 References
 
@@ -7988,20 +8012,21 @@ Three consequences follow for whoever maintains this system. Dependency refresh 
 - `services/customer-orders-api/requirements.txt` — established the four exact pins (lines 1–4), that test tooling (`pytest`, `httpx`) is installed as runtime dependency, and that no server, data client, cloud SDK, telemetry or process-introspection library is available to the service.
 - `services/customer-orders-api/app/main.py` — established the module-level stores that are the only persistence (line 6); the constant `GET /health` handler (lines 21–23); the registration handler that keys users by e-mail and stores the password verbatim (lines 25–31, password at line 30); the token that is never validated (line 38); catalogue create and unpaginated list (lines 40–48); the order path with in-place stock decrement and no customer reference (lines 50–67); and the order retrieval route (lines 69–73) that leaves orders with no listing route.
 - `services/customer-orders-api/tests/test_routes.py` — established the four Python assertions, three of them happy path, that form the whole quality gate for the service (26 lines).
-- `services/warehouse-catalogue-api/` — established the complete Node service surface: one manifest, one README, one bootstrap module, one application module and one test module, with no configuration or deployment artefact.
+- `services/warehouse-catalogue-api/` — established the complete Node service surface: one manifest, one README, one bootstrap module, one application module and two test files (`test/routes.test.js` and `test/e2e/shipment-flow.test.js`), with no configuration or deployment artefact.
 - `services/warehouse-catalogue-api/README.md` — established the documented install and start commands (lines 6–7) and the test command (line 10), and that the documented start command is the defective one (§8.5.2).
 - `services/warehouse-catalogue-api/package.json` — established `"private": true` (line 4) which blocks publication, the `start` script pointing at `src/server.js` and the `test` script using `node --test` (line 5), the single exact dependency `express` 4.21.2 (line 6), the empty `devDependencies` (line 7) and the absence of any `engines` constraint.
 - `services/warehouse-catalogue-api/src/index.js` — established the only `process.env.PORT` read with default 3000 (line 2) and the single `app.listen` call with no host argument (line 3), which is the source of the all-interfaces exposure and the startup banner.
 - `services/warehouse-catalogue-api/src/server.js` — established `express.json()` as the only middleware (line 3); the two module-level `Map` stores (lines 5–6); the constant health handler (line 8); the unpaginated inventory listing (line 21); the sequential `SHP-<n>` identifier (line 32); the shipment record including destination and status (line 33); the one-way dispatch transition (lines 44–51); and the export-only module tail (line 53), which explains why `npm start` never listens.
-- `services/warehouse-catalogue-api/test/routes.test.js` — established that the only Node assertion is a real-listener health check on an ephemeral port (lines 7–17, `app.listen(0)` at line 8, `fetch` at line 11) and that full workflow coverage is explicitly absent (comment at line 6).
+- `services/warehouse-catalogue-api/test/routes.test.js` — established one of the two Node assertions: a real-listener health check on an ephemeral port (lines 7–17, `app.listen(0)` at line 8, `fetch` at line 11), with full workflow coverage explicitly absent from that file (comment at line 6).
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — established the second Node assertion and the environment it needs: a `net` probe reserving a loopback port (lines 27–34), a `spawn` of `src/index.js` with `PORT` (lines 36–40), a bounded readiness poll (lines 63–111), five requests and `SIGTERM`-to-`SIGKILL` teardown (lines 115–232). Any host or CI runner executing `npm test` must therefore permit loopback binding and process spawning.
 
 **Repository and runtime verification performed.**
 
-- `git ls-tree -r HEAD`, `git submodule status`, `git ls-tree -r --name-only` in each child, `git rev-list --count HEAD` and `git tag` — established the 13 tracked files (3 + 5 + 5), the gitlink pins `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `f9f72d1c37091f8845e3e3727515fa713ebe20b1`, the parent commit `395c1ce`, the single-commit history of each repository, the absence of any tag, and the absence of any non-sample git hook.
+- `git ls-tree -r HEAD`, `git submodule status`, `git ls-tree -r --name-only` in each child, `git rev-list --count HEAD` and `git tag` — established the 14 tracked files (3 + 5 + 6), the gitlink pins `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` and `5f61e29f6a058770f6af42fd25647f0066ac60f9`, the parent's nine commits at HEAD `aa4d03b`, the single-commit customer history against the four-commit warehouse history (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`), the absence of any tag, and the absence of any non-sample git hook.
 - Full-tree filename sweep for `Dockerfile*`, `*.dockerfile`, `docker-compose*`, `.dockerignore`, `*.tf`, `*.tfvars`, `*.yaml`, `*.yml`, `Makefile`, `Procfile`, `Jenkinsfile`, `*.service`, `*.conf`, `*.ini`, `*.toml`, `*.cfg`, `.env*`, `*.sh`, `*.ps1`, `*.bat`, `.nvmrc`, `.python-version`, `CODEOWNERS`, `LICENSE*`, `COPYING*`, `*lock*` — returned only `README.md` files and `.pytest_cache/README.md`, establishing that no container, IaC, orchestration, pipeline, configuration, licence or lockfile artefact exists.
-- Case-insensitive full-tree text sweep for `docker`, `kubernetes`, `k8s`, `helm`, `terraform`, `ansible`, `cloudformation`, `pulumi`, `github actions`, `gitlab-ci`, `jenkins`, `circleci`, `aws`, `azure`, `gcp`, `heroku`, `vercel`, `nginx`, `systemd`, `supervisor`, `prometheus`, `grafana`, `datadog`, `newrelic`, `sentry`, `load balancer`, `replica`, `autoscal`, plus sweeps for `process.env`, `os.environ`, `NODE_ENV`, `fs`, `open(`, `writeFile`, `readFile`, `json.dump`, `mkdir`, `requests`, `urllib`, `axios`, `node-fetch`, `process.platform`, `sys.platform`, `child_process`, `subprocess`, `lint`, `eslint`, `prettier`, `ruff`, `black`, `flake8`, `mypy`, `coverage`, `audit` — established the total absence of cloud, container, orchestration, monitoring, filesystem, outbound-client, platform-specific and static-analysis references, and that the only environment variable read anywhere is `PORT`.
+- Case-insensitive full-tree text sweep for `docker`, `kubernetes`, `k8s`, `helm`, `terraform`, `ansible`, `cloudformation`, `pulumi`, `github actions`, `gitlab-ci`, `jenkins`, `circleci`, `aws`, `azure`, `gcp`, `heroku`, `vercel`, `nginx`, `systemd`, `supervisor`, `prometheus`, `grafana`, `datadog`, `newrelic`, `sentry`, `load balancer`, `replica`, `autoscal`, plus sweeps for `process.env`, `os.environ`, `NODE_ENV`, `fs`, `open(`, `writeFile`, `readFile`, `json.dump`, `mkdir`, `requests`, `urllib`, `axios`, `node-fetch`, `process.platform`, `sys.platform`, `subprocess`, `lint`, `eslint`, `prettier`, `ruff`, `black`, `flake8`, `mypy`, `coverage`, `audit` — established the total absence of cloud, container, orchestration, monitoring, filesystem, outbound-client, platform-specific and static-analysis references in product code, and that the only environment variable read anywhere is `PORT`. A separate `child_process` hit resolves to `require('node:child_process')` in the journey harness, which is test code.
 - `python3 -m pytest -q` — 4 tests passed in 0.19 s on Python 3.12.3 with the pinned versions resolved (fastapi 0.115.6, uvicorn 0.34.0, pydantic 2.14.2, httpx 0.28.1, pytest 8.3.4).
-- `npm install` and `npm test` in the warehouse service — 69 packages installed (5 MB), `express` resolving to 4.21.2, and 1 test passing in 182 ms; `npm test` on a fresh clone without `node_modules` fails with `Cannot find module 'express'` and zero passing tests.
+- `npm install` and `npm test` in the warehouse service — 69 packages installed (5 MB), `express` resolving to 4.21.2, and 2 tests passing in about 0.28 s (journey ≈0.18 s, health probe ≈0.04 s); `npm test` on a fresh clone without `node_modules` fails with `Cannot find module 'express'` and zero passing tests.
 - Process measurement with `uvicorn app.main:app --host 127.0.0.1 --port 8010` and `PORT=3011 node src/index.js` (`ps -o pid,rss,vsz,nlwp`) — established 43,484 KB RSS with 1 thread and 63,816 KB RSS with 7 threads, both answering `GET /health` with 200, and the four-line startup banner; `SIGTERM` to uvicorn produced the graceful `Shutting down` / `Application shutdown complete` / `Finished server process` sequence.
 - `npm start` and `PORT=not-a-port node src/index.js` — established that `npm start` exits 0 with no listener, that a malformed `PORT` binds a Unix domain socket named after its value in the working directory rather than failing, and that an unset `PORT` binds 3000 with health 200.
 - `pip install --target` of the four pins and `pip download --platform manylinux2014_aarch64` of the same set — established a 22,296 KB install across 19 distributions with `starlette 0.41.3`, `pydantic 2.14.4`, `anyio 4.16.0` and `certifi 2026.11.20` resolved despite not being declared, and that every distribution, including the native `pydantic_core`, publishes an arm64 wheel.
@@ -8016,7 +8041,6 @@ Three consequences follow for whoever maintains this system. Dependency refresh 
 - [web] Node.js v22 HTTP API documentation, `server.requestTimeout`, `server.headersTimeout` and `server.keepAliveTimeout` (https://nodejs.org/docs/latest-v22.x/api/http.html) — the platform timeout defaults (300 000 ms request timeout, 5 000 ms keep-alive) cited for the performance-metric and connection rows, which apply because `app.listen` constructs an `http.Server` with no timeout configured in code.
 - Cross-referenced specification sections — §3.6 for the toolchain, packaging absence, runtime prerequisite derivation and the `npm start` defect; §6.5 for the monitoring determination, derived MON thresholds, probe limits and incident procedures; §6.4 for the absent authentication, transport security and audit controls; §5.1 for component identities and the absence of service-to-service traffic; §1.3 for scope exclusions including build, container and pipeline automation. These were consistency checks; no fact in this section rests on them where the source files or a verification run were available.
 
-
 # 9. Appendices
 
 ## 9.1 Additional Technical Information
@@ -8027,27 +8051,29 @@ The user-supplied inputs for this specification carried no narrative context and
 
 | Register | What it consolidates | Owner section for the discussion | Added value here |
 | --- | --- | --- | --- |
-| 9.1.2 Artefact manifest | All 13 tracked files with byte and newline counts | §1.2.2, §3.1 | Sizes and scope in one inventory |
+| 9.1.2 Artefact manifest | All 14 tracked code files with byte and newline counts | §1.2.2, §3.1 | Sizes and scope in one inventory |
 | 9.1.3 Pinned coordinates | Commits, branches and clone URLs | §2.5.5, §8.1 | The exact revision each claim is bounded to |
 | 9.1.4 Transitive resolution | Concrete versions resolved beneath the five pins | §3.3, §3.2 | §3.3 names families; this names versions |
 | 9.1.5 Wire literals | Every rejection body, verbatim | §4.1.1.3, §4.1.1.4 | Copy-exact strings for a client implementer |
 | 9.1.6 Record shapes | Stored keys and their optionality | §6.2.1, §4.1.2.1 | Absent-key behaviour stated per record |
 | 9.1.7 Measurements | Runtime and install figures from verification runs | §6.5, §8.1 | Quantities no section lists together |
 | 9.1.8 Reproduction set | Commands and their observed outcomes | §3.6, §8.5 | A single runnable sequence |
-| 9.1.9 Discrepancy register | Where one artefact contradicts another | §1.2.1, §6.5.6 | Consolidated with IDs R-01 to R-09 |
+| 9.1.9 Discrepancy register | Where one artefact contradicts another | §1.2.1, §6.5.6 | Consolidated with IDs R-01 to R-09, extended by R-10 and R-11 for the discrepancies this re-sync added |
 | 9.1.10 Identifier register | The specification's own ID prefixes | §2.4, §4.1, §5.1, §6.4, §6.5 | A key to the numbering used throughout |
 
 Two properties hold for everything in this appendix. No new behaviour is asserted: each value is either read from a tracked file or measured during a verification run of the pinned commits. And no value is normative unless the owning section says so — the registers are reference material, not additional requirements.
 
 ### 9.1.2 Repository Artefact Manifest
 
-The parent repository tracks three files and two gitlinks; the two children together track ten files. That is the complete codebase.
+The parent repository tracks three code files and two gitlinks; the two children together track eleven files. That is the complete codebase. The parent additionally tracks two documentation files under `blitzy/documentation/`, which are not part of the code inventory.
 
 | Path | Bytes | Lines | Scope |
 | --- | --- | --- | --- |
 | `.gitignore` | 10 | 1 | Parent, tracked |
 | `.gitmodules` | 332 | 6 | Parent, tracked |
 | `README.md` | 629 | 9 | Parent, tracked |
+| `blitzy/documentation/Technical Specifications.md` | 878 312 | — | Parent, tracked; documentation, not code |
+| `blitzy/documentation/Project Guide - 20e74bb0-0cb0-4055-9359-eb4be873438c.md` | 46 581 | — | Parent, tracked; documentation, not code |
 | `services/customer-orders-api` | — | — | Parent gitlink, mode 160000 |
 | `services/warehouse-catalogue-api` | — | — | Parent gitlink, mode 160000 |
 | `services/customer-orders-api/README.md` | 636 | 13 | Customer child |
@@ -8060,8 +8086,9 @@ The parent repository tracks three files and two gitlinks; the two children toge
 | `services/warehouse-catalogue-api/src/index.js` | 147 | 3 | Warehouse child, bootstrap |
 | `services/warehouse-catalogue-api/src/server.js` | 2 020 | 53 | Warehouse child, entire service |
 | `services/warehouse-catalogue-api/test/routes.test.js` | 614 | 17 | Warehouse child |
+| `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` | 9 874 | 235 | Warehouse child, process-level journey |
 
-Totals: 13 tracked files, 8 352 bytes, 226 newline-terminated lines. Line counts are `wc -l` counts, so a file that ends with a newline shows one further numbered line in an editor — `app/main.py` at 74, `src/server.js` at 54, `tests/test_routes.py` at 27 — which is why both figures appear across the document; the smaller figure is the one to compare against byte-for-byte edits.
+Totals: 14 tracked code files, 18 226 bytes, 461 newline-terminated lines. Line counts are `wc -l` counts, so a file that ends with a newline shows one further numbered line in an editor — `app/main.py` at 74, `src/server.js` at 54, `tests/test_routes.py` at 27, `test/e2e/shipment-flow.test.js` at 236 — which is why both figures appear across the document; the smaller figure is the one to compare against byte-for-byte edits.
 
 `git status` reports exactly one working-tree difference in the checkout: `services/customer-orders-api` is modified solely by an untracked `app/__pycache__/` directory left behind by verification runs. The warehouse child's working tree is clean, no `node_modules` is present, and no build output, log or generated file exists anywhere.
 
@@ -8069,16 +8096,16 @@ Totals: 13 tracked files, 8 352 bytes, 226 newline-terminated lines. Line counts
 
 | Coordinate | Value | Source |
 | --- | --- | --- |
-| Parent HEAD | `395c1ce` "Add two child repositories as Git submodules", single commit | `git log` |
+| Parent HEAD | `aa4d03b` "Merge pull request #2", nine commits | `git log` |
 | Parent branch | `2511_01` | `git rev-parse --abbrev-ref HEAD` |
 | Customer child pin | `04259f82d5a8f87ff9d81d5fdd1dfdefaee4e564` | `git ls-tree HEAD services/` |
 | Customer child ref | `heads/2511_01`, single commit "Add customer orders API analysis fixture" | `git submodule status` |
-| Warehouse child pin | `f9f72d1c37091f8845e3e3727515fa713ebe20b1` | `git ls-tree HEAD services/` |
-| Warehouse child ref | `heads/2511_01`, single commit "Add warehouse catalogue API analysis fixture" | `git submodule status` |
+| Warehouse child pin | `5f61e29f6a058770f6af42fd25647f0066ac60f9` | `git ls-tree HEAD services/` |
+| Warehouse child ref | `heads/2511_01`, four commits: `f9f72d1` "Add warehouse catalogue API analysis fixture", `14520ca` "Add end-to-end test for the inventory-to-dispatch shipment flow", `a3125c1` "Harden the end-to-end shipment flow test", `5f61e29` "Correct the end-to-end harness header comment's level claim" | `git submodule status`; `git log` in the child |
 | Clone URLs | `https://github.com/lakshya-blitzy/child_one_repo_of_submodule_ABK_7598.git`; `.../child_two_repo_of_submodule_ABK_7598.git` | `.gitmodules` lines 1–6 |
 | Pin mechanism | Gitlink only; `.gitmodules` declares `path` and `url` with no `branch`, `update` or `ignore` key | `.gitmodules` lines 1–6 |
 
-Because no branch is pinned in `.gitmodules`, the gitlink is the sole authority for which revision was analysed. Each child's branch head coincides with the pin today only because each history holds one commit; a child that advanced would move its branch while the gitlink stayed, and nothing in the checkout records the difference. Any re-derivation of a requirement in §2.5 must therefore be tied to the SHA, not to the branch name.
+Because no branch is pinned in `.gitmodules`, the gitlink is the sole authority for which revision was analysed. For the customer child the branch head and the pin still coincide because its history holds one commit. For the warehouse child they coincide only because the parent was re-pinned in the same change that advanced the child: the child's branch moved from `f9f72d1` to `5f61e29` through three commits, and what keeps this specification's claims true is the gitlink, not the branch. That is precisely the event the earlier form of this paragraph anticipated, and it settles the rule the appendix states: any re-derivation of a requirement in §2.5 must be tied to the SHA, never to the branch name. Nothing in the checkout records the difference between the two, so a reader who re-derives from `heads/2511_01` today may be reading code one commit ahead of the pin.
 
 ### 9.1.4 Transitive Dependency Resolution Observed at Install
 
@@ -8153,9 +8180,10 @@ Two consequences follow for anyone consuming these shapes. A shipment read befor
 | Measurement | Observed result | How it was obtained | Discussed in |
 | --- | --- | --- | --- |
 | Python suite | 4 passed, 1 warning, 0.19 s | `python3 -m pytest -q` in `services/customer-orders-api` | §6.6, §2.5.2 |
-| Node suite, dependencies installed | 1 test, 1 pass, 0 fail | `node --test` after `npm install` added 69 packages | §6.6 |
+| Node suite, dependencies installed | 2 tests, 2 pass, 0 fail; ≈0.28 s total, of which the journey takes ≈177 ms (180 ms, 176 ms on two runs) and the health probe ≈37 ms | `node --test` after `npm install` added 69 packages | §6.6 |
 | Node suite, fresh checkout | Fails with `Cannot find module 'express'` | `node --test` before install, no `node_modules` and no lockfile | §6.5.4.3 |
-| Node coverage over the delivered suite | `src/server.js` 45.28 % lines, 100 % branches, 16.67 % functions | Node built-in coverage with `node --test` | §6.6 |
+| Node coverage over the delivered suite | `src/server.js` 45.28 % lines, 100 % branches, 16.67 % functions; `test/e2e/shipment-flow.test.js` 86.38 / 70.00 / 55.56; `test/routes.test.js` 100 / 100 / 100 | Node built-in coverage with `node --test` | §6.6 |
+| Why the `src/server.js` figure is unchanged by the journey | The figure describes the in-process health probe only, because the journey's server-side execution happens in a spawned child the reporter does not instrument | The same coverage run, read alongside the harness's `spawn` call | §6.6.1.1 |
 | Python process footprint | 1 thread, RSS ≈ 43 MB (~42.5 MiB), VSZ ≈ 51.5 MB | `uvicorn app.main:app --host 127.0.0.1 --port 8010` under measurement | §8.1 |
 | Node process footprint | 7 threads, RSS ≈ 62 MB, VSZ ≈ 973 MB | `PORT=3011 node src/index.js` under measurement | §8.1 |
 | Python dependency install | 19 distributions, 22 296 KB | `pip install -r requirements.txt` | §8.1, 9.1.4 |
@@ -8178,11 +8206,11 @@ Two consequences follow for anyone consuming these shapes. A shipment read befor
 | Verify the order service | `pytest -q` in the same folder | 4 passed |
 | Install the Node stack | `npm install` in `services/warehouse-catalogue-api` | 69 packages added; no lockfile written back |
 | Run the warehouse service | `node src/index.js` (optionally with `PORT`) | Binds all interfaces on `PORT` or 3000 and prints the banner. `npm start` does **not** serve traffic — see R-01 |
-| Verify the warehouse service | `npm test` or `node --test` | 1 test passing once `npm install` has run |
+| Verify the warehouse service | `npm test` or `node --test` | 2 tests passing once `npm install` has run: the in-process health probe and the spawned-process journey, which reserves its own loopback port and stops the child it started |
 
 ```mermaid
 flowchart TD
-  CLONE["git clone --recurse-submodules"] --> PIN["Gitlinks resolve to 04259f8 and f9f72d1"]
+  CLONE["git clone --recurse-submodules"] --> PIN["Gitlinks resolve to 04259f8 and 5f61e29"]
   PIN --> PYINSTALL["pip install -r requirements.txt"]
   PIN --> NPMINSTALL["npm install"]
   PYINSTALL --> PYRUN["uvicorn app.main:app on 127.0.0.1:8000"]
@@ -8190,7 +8218,7 @@ flowchart TD
   PYRUN --> PROBE["GET /health returns status ok"]
   NDRUN --> PROBE
   PYINSTALL --> PYTEST["pytest -q: 4 passed"]
-  NPMINSTALL --> NDTEST["node --test: 1 passed"]
+  NPMINSTALL --> NDTEST["node --test: 2 passed"]
 ```
 
 ### 9.1.9 Discrepancy Register
@@ -8201,13 +8229,15 @@ Each entry is a place where one delivered artefact states one thing and another 
 | --- | --- | --- | --- |
 | R-01 | The documented Node start command serves no traffic | `package.json` line 5 runs `node src/server.js`, which only exports the app at line 53; the bind is `app.listen` in `src/index.js` line 3; both child `README.md` line 7 list `npm start` | A supervisor following the README starts a process that exits immediately |
 | R-02 | The order service describes "authentication" but enforces none | `README.md` line 3 names authentication; `main.py` line 38 issues `token-<user_id>` and no route reads it | Any caller reaches every route; the token cannot be verified by anyone |
-| R-03 | The Node test file claims more than it tests | `test/routes.test.js` lines 5–6 say the tests focus on "the health route and a single validation contract"; the file holds one health test | Coverage is read as broader than it is; the child README's "Only the health route is currently tested" (line 13) is the accurate statement |
+| R-03 | Two Node artefacts misstate their own package, in opposite directions | `test/routes.test.js` lines 5–6 claim the tests focus on "the health route and a single validation contract", yet that file holds exactly one test, the health probe. The warehouse `README.md` line 13 states "Only the health route is currently tested", yet `test/e2e/shipment-flow.test.js` exercises five of the six routes end to end | The comment overstates one file and the README understates the package; neither can be used to judge coverage, and the accurate source is the two test files plus §2.5.2 |
 | R-04 | `EmailStr` is imported but never used | `app/main.py` line 2 imports it; no model or validator applies it | The import implies e-mail format validation that does not occur |
 | R-05 | `quantity` means different things in the two services | `server.js` line 12 accepts `quantity < 0` as valid, so zero intake passes; lines 27–28 require `quantity > 0` for a shipment; `main.py` line 55 requires `> 0` for an order | A client reusing one rule for both services gets a rejection on one and acceptance on the other |
 | R-06 | Malformed JSON bypasses the uniform error envelope | `express.json()` at `server.js` line 3 hands parse failures to Express's default handler | A JSON-only client breaks on a 400 HTML page that also carries a stack trace while `NODE_ENV` is unset |
 | R-07 | A wrong method on the Node service reports 404, not 405 | Express 4.21.2 has no 405 path; verified with `PUT /inventory` | A client cannot distinguish a wrong method from a wrong path |
-| R-08 | Pin discipline rests on a single-commit history | Each child has one commit and `.gitmodules` pins no branch | A child that advanced would move its branch head silently; the gitlink is the only tie to the analysed code |
+| R-08 | Pin discipline no longer rests on a single-commit history | The warehouse child advanced from `f9f72d1` through `14520ca` and `a3125c1` to `5f61e29`, and the parent gitlink moved with each advance; the customer child still holds one commit; `.gitmodules` pins no branch and no repository carries a tag | The premise this register recorded has been realised: single-commit history no longer holds, and the gitlink is now demonstrably the only tie to the analysed code. A reader who re-derives from the branch head may be one commit ahead of the pin |
 | R-09 | Shipment identifiers are derived from collection size | `server.js` line 32 builds `SHP-<shipments.size + 1>` | After a restart the sequence restarts, so ids repeat and previously stored shipments would be overwritten |
+| R-10 | The warehouse README's gap list declares a journey that is now tested | `services/warehouse-catalogue-api/README.md` line 13 names "receiving inventory, creating a shipment, verifying inventory decrement, retrieving the shipment and dispatching it" as missing; `test/e2e/shipment-flow.test.js` performs exactly that sequence and asserts the decrement | The declared gap list overstates what is unproven; the remaining open warehouse items are duplicate SKU, insufficient inventory, repeated dispatch, invalid payloads and unknown identifiers |
+| R-11 | The Node coverage percentage describes less than the package | `node --test --experimental-test-coverage` attributes 45.28 % line coverage to `src/server.js`, because the journey's server-side execution happens in a spawned child the reporter does not instrument | The figure reads as thin coverage of a lightly tested service, when in fact all six routes are exercised at runtime; the percentage and the route count measure different things |
 
 ### 9.1.10 Specification Identifier Register
 
@@ -8230,14 +8260,13 @@ The document uses short ID prefixes to trace statements between sections. This r
 
 ## 9.2 Glossary
 
-Each definition states the meaning the term carries in this document, which is sometimes narrower than its general usage. Where a term names something the checkout lacks, the definition says so and the owning section records the absence.
-
 | Term | Definition in this specification | Anchor |
 | --- | --- | --- |
 | Absence finding | A statement that a capability, library or configuration does not exist anywhere in the checkout, established by a text search over every file rather than by failing to find it by name | §1.2.1, §6.5.1 |
 | Application object | The module-level instance built at import: `FastAPI(title="Customer Orders API")` in `app/main.py` line 5, or `express()` in `src/server.js` line 2. Both carry the routes and the stores, so the object outlives any request | §1.2.2, §5.2 |
 | Artefact | Any tracked repository file, manifest or recorded run output treated as evidence. The complete set is listed in 9.1.2 | §9.1.9 |
-| Asserted requirement | A requirement with at least one test that would fail if the behaviour changed. Six of the 51 requirements qualify | §2.5.2 |
+| Asserted requirement | A requirement with at least one test that would fail if the behaviour changed. Twelve of the 51 requirements qualify: eleven through a happy-path response and one, F-006-RQ-002, through a rejection | §2.5.2 |
+| Bounded readiness poll | The journey harness's start-up gate: repeated `GET /health` attempts every 100 ms inside a 10 s deadline, each attempt also capped at 2 s, so a slow or wedged start fails deterministically instead of hanging | §6.6.1.3 |
 | Carrier | The shipment field written only at dispatch, defaulting to `standard` and absorbing any falsy submitted value. Absent from a shipment read before dispatch | §9.1.6 |
 | Catalogue | The `products` collection of the order service, keyed by generated UUID and returned whole in insertion order by `GET /products` | §4.1.2.1 |
 | Child repository | One of the two submodules mounted under `services/`. It owns its manifest, source, README and tests, and shares no code or configuration with its sibling | §1.2.2, 9.1.3 |
@@ -8245,9 +8274,8 @@ Each definition states the meaning the term carries in this document, which is s
 | Derived item | A requirement, threshold or design element that this specification states because the repository lacks it, marked as derived wherever it appears. None is implemented in the checkout | §6.5.2.4 |
 | Dispatch | The one-way status transition of a shipment from `created` to `dispatched`, after which the reserved stock is permanently held and a repeat attempt returns 409 | §4.1.1.1 |
 | Divergence | The state in which two processes hold different contents for the same collection because each keeps its own in-memory store. It is silent, since no probe or endpoint exposes it | §1.3.2, §6.5.3.5 |
-| Error envelope | The outer shape of a failure body: `{"detail": …}` for FastAPI and `{"error": …}` for Express. Framework-generated failures bypass both | §1.2.2, §9.1.5 |
-| Ephemeral port | A port chosen by the operating system when a listener binds port `0`, as the Node suite does, so the test never collides with a running service | §6.6.1.3 |
-| Gitlink | The mode-160000 tree entry in the parent that records a child repository's exact commit. It, not `.gitmodules`, is the authority for the analysed revision | 9.1.3 |
+| Ephemeral port | A port the test does not choose. Two forms appear: the OS-assigned port from binding `0`, as `test/routes.test.js` does, and the free port the journey harness reserves with a `net` probe and then hands to the child it spawns through `PORT`. Python binds nothing | §6.6.1.3 |
+| Gitlink | The mode-160000 tree entry in the parent that records a child repository's exact commit. It, not `.gitmodules`, is the authority for the analysed revision, and it currently records `04259f8` for the customer child and `5f61e29` for the warehouse child | 9.1.3 |
 | Guard clause | An early-exit condition at the top of a handler. On the Python side it raises `HTTPException`; on the Node side it returns `res.status(...).json({ error })` | §4.1.1.3 |
 | Health contract | The single contract both services share: `GET /health` returning 200 with the body `{"status": "ok"}`, reading no state and reporting no version | §6.5.3.1 |
 | In-memory store | A module-level `dict` (`users`, `products`, `orders`) or `Map` (`inventory`, `shipments`) that is the only persistence. It is process-scoped, unshared and lost on restart | §6.2.1 |
@@ -8258,9 +8286,10 @@ Each definition states the meaning the term carries in this document, which is s
 | Module-level singleton | A value created once at import and shared by every request in the process. It is why the Python suite must clear the stores between tests | §1.2.2 |
 | Order | The record `{id, product_id, quantity, total}` created by `POST /orders`. It holds no customer, status, timestamp or currency | §9.1.6 |
 | Order total | `round(price * quantity, 2)`, computed once at creation and never recomputed, so a later price change cannot alter it | §4.1.1.1 |
-| Parent repository | The metadata-only root that tracks three files and two gitlinks and executes nothing. It is not a monorepo: it owns no shared manifest or code | §1.2.2 |
-| Pin | An exact version string or commit that fixes a dependency or revision. Five dependency pins and two commit pins exist | 9.1.3, §3.3 |
+| Parent repository | The metadata-only root that tracks three code files and two gitlinks and executes nothing. It is not a monorepo: it owns no shared manifest or code | §1.2.2 |
+| Pin | An exact version string or commit that fixes a dependency or revision. Five dependency pins and two commit pins exist: `04259f8` for the customer child and `5f61e29` for the warehouse child | 9.1.3, §3.3 |
 | Plaintext credential | A password stored and compared verbatim, as `app/main.py` lines 30 and 36 do, with no hash, salt or key-derivation function anywhere in the checkout | §6.4.2.5 |
+| Process-level end-to-end test | A test that runs the service as its own operating-system process and drives it only through its HTTP surface. The checkout contains exactly one, the warehouse shipment journey, and it owns the child's port, readiness and teardown | §6.6.1.3 |
 | Product | The order-service record `{name, price, stock}`, identified by a generated UUID with no SKU, currency or bounds on price or stock | §9.1.6 |
 | Reorder level | The per-item inventory threshold, defaulting to 5. It is stored and returned but never compared with `quantity` by any code path, so it is a data field rather than a control | §6.5.3.3 |
 | Scan fixture | The role the parent declares for itself: a repository whose purpose is to be analysed as having no directly owned testable behaviour while both gitlinks are discovered at their pinned commits | `README.md` line 9 |
@@ -8268,7 +8297,7 @@ Each definition states the meaning the term carries in this document, which is s
 | SKU | The caller-supplied stock-keeping string that keys the `inventory` Map and is referenced by `shipments.sku`. It has no relationship to any product UUID | §4.1.2.1 |
 | Stock and quantity | The two independent counters reduced by the two services: `stock` on a product and `quantity` on an inventory item. No code keeps them consistent with each other | §4.1.1.1 |
 | Store clearing | The `setup_function` in `tests/test_routes.py` that empties `users`, `products` and `orders` before each test, required because the stores are module-level singletons | §6.6.1.1 |
-| Test client | `fastapi.testclient.TestClient`, which calls the ASGI app in-process without opening a socket, unlike the Node suite's real ephemeral listener | §6.6.1.1 |
+| Test client | `fastapi.testclient.TestClient`, which calls the ASGI app in-process without opening a socket, unlike the two Node lanes, which use a real listener in-process and a spawned process over loopback | §6.6.1.1 |
 | Token | The string `token-<user_id>` returned by `POST /login`. It is derived, unsigned, never stored, never expired and never read by any route | §6.4.2.4 |
 | Traceability | The link from a feature to its requirements, implementation site and asserting test, maintained in §2.5 with `F-` and `RQ-` identifiers | §2.5.1 |
 | Transactional gap | The property that a stock decrement and the record it belongs to are written by two separate statements with no lock, so a failure or a concurrent request can separate them | §1.2.1 |
@@ -8342,27 +8371,29 @@ Every register in this appendix rests on the files below, on the git commands na
 **Repository files and folders.**
 
 - `.gitmodules` — established the two submodule mount paths and HTTPS clone URLs with no `branch`, `update` or `ignore` key, so the gitlink is the only pin (9.1.3).
-- `README.md` (repository root) — established the metadata-only declaration (line 3), the description of each child as Python/FastAPI and JavaScript/Express (lines 5–7), and the pinned-commit analysis expectation (line 9) that bounds every absence finding.
+- `README.md` (repository root) — established the metadata-only declaration (line 3), the description of each child as Python/FastAPI and JavaScript/Express (lines 5–7), and the pinned-commit analysis expectation (line 9) that bounds every absence finding. The parent also tracks the two files under `blitzy/documentation/`, recorded in 9.1.2.
 - `.gitignore` — established that `.DS_Store` is the sole exclusion, so no build output, credential pattern or lockfile is ignored.
 - `services/` — established the two-service inventory with no shared code, manifest, configuration or call between the services.
-- `services/customer-orders-api/README.md` — established the documented loopback run command (line 7), the test command (line 10) and the declared analysis gaps (line 13) quoted in R-02 and R-03.
+- `services/customer-orders-api/README.md` — established the documented loopback run command (line 7), the test command (line 10) and the declared analysis gaps (line 13) quoted in R-02.
 - `services/customer-orders-api/requirements.txt` — established the four exact pins and the absence of a lock, hash or dev/runtime split (9.1.4).
 - `services/customer-orders-api/app/__init__.py` — established that the package initialiser is empty, so `app.main` is the entire implementation.
 - `services/customer-orders-api/app/main.py` — the primary evidence for the route set, the thirteen rejection strings, the guard order, the plaintext credential store, the unsigned token and the order record shape (9.1.5, 9.1.6).
 - `services/customer-orders-api/tests/test_routes.py` — established the four assertions, the store-clearing `setup_function` and the in-process `TestClient` approach (9.1.7).
-- `services/warehouse-catalogue-api/README.md` — established the documented `npm install` / `npm start` sequence (lines 6–7) that R-01 contradicts, and the declared gaps (line 13).
+- `services/warehouse-catalogue-api/README.md` — established the documented `npm install` / `npm start` sequence (lines 6–7) that R-01 contradicts, and the declared gaps (line 13) that R-03 and R-10 record as stale for the end-to-end journey.
 - `services/warehouse-catalogue-api/package.json` — established the single Express pin, the empty `devDependencies`, CommonJS with no `type` field, and the `start` script naming `src/server.js` (R-01).
-- `services/warehouse-catalogue-api/src/index.js` — established the only environment read in the checkout (`process.env.PORT`) the default port 3000, the single `app.listen` call and the one startup log line.
+- `services/warehouse-catalogue-api/src/index.js` — established the only environment read in the checkout (`process.env.PORT`), the default port 3000, the single `app.listen` call and the one startup log line.
 - `services/warehouse-catalogue-api/src/server.js` — established the six routes, the seven rejection strings, the two `Map` stores, the `reorderLevel` default of 5, the sequential `SHP-<n>` identifier and the dispatch transition (9.1.5, 9.1.6, R-05, R-09).
-- `services/warehouse-catalogue-api/test/routes.test.js` — established the single health assertion over a real ephemeral socket and the comment that R-03 records as overstating coverage.
+- `services/warehouse-catalogue-api/test/routes.test.js` — established the health assertion over a real ephemeral socket and the comment that R-03 records as overstating that file.
+- `services/warehouse-catalogue-api/test/e2e/shipment-flow.test.js` — established the process-level journey, the reserved loopback port handed to a spawned `src/index.js`, the bounded readiness poll, the five requests and the `SIGTERM`-to-`SIGKILL` teardown; it is also the evidence behind R-10 and R-11.
 
 **Git and runtime verification.**
 
 - `git ls-files -s`, `git ls-tree HEAD services/` and `git submodule status` — established the object identifiers, mode-160000 gitlinks and pinned commits in 9.1.2 and 9.1.3.
-- `git log`, `git rev-parse --abbrev-ref HEAD` and `git status --porcelain` — established the single-commit history of each repository, the parent branch `2511_01`, and that the only working-tree difference is the untracked `app/__pycache__/` directory.
-- `wc -c` and `wc -l` over all 13 tracked files — established the byte and newline counts in 9.1.2 and the counting convention that reconciles the 73/74 and 53/54 line figures.
+- `git log`, `git rev-parse --abbrev-ref HEAD` and `git status --porcelain` — established the parent's nine commits at HEAD `aa4d03b`, the single-commit customer history against the four-commit warehouse history (`f9f72d1`, `14520ca`, `a3125c1`, `5f61e29`), the absence of any tag, the parent branch `2511_01`, and that the only working-tree difference is the untracked `app/__pycache__/` directory.
+- `wc -c` and `wc -l` over all 14 tracked code files — established the byte and newline counts in 9.1.2 and the counting convention that reconciles the 73/74, 53/54, 17/18 and 235/236 line figures.
 - `pip install -r requirements.txt` followed by version queries — established the resolved transitive set in 9.1.4 and the drift between two installs of the same pins.
-- `npm install` and `node --test` — established the 69-package install, the single passing test and the `Cannot find module 'express'` failure on a fresh checkout (9.1.7).
+- `npm install` and `node --test` — established the 69-package install, the two passing tests in about 0.28 s and the `Cannot find module 'express'` failure on a fresh checkout (9.1.7).
+- `node --test --experimental-test-coverage` — established the coverage figures in 9.1.7, including the finding that `src/server.js` is measured only through the in-process health probe (R-11).
 - `python3 -m pytest -q`, `uvicorn app.main:app --host 127.0.0.1 --port 8000`, `node src/index.js` and `curl -si` — established the suite result, the startup output, the process footprints and the header and body values in 9.1.7.
 - `npm start` under a timeout — established R-01 directly: exit status 0, banner only, no listener.
 - `PORT=not-a-port node src/index.js` — established the non-numeric port behaviour recorded in 9.1.7.
@@ -8375,6 +8406,7 @@ Every register in this appendix rests on the files below, on the git commands na
 - [web] Node.js v22 HTTP documentation (`server.requestTimeout`, `server.headersTimeout`, `server.keepAliveTimeout`, `server.keepAliveTimeoutBuffer`) — confirmed the platform timeout defaults that apply to `app.listen`, recorded in §6.5.3.2, and that `node:test` is available to the `test` script.
 - [web] Express 4.21.2 / body-parser 1.20.3 JSON limit documentation — confirmed the 100 KB default that yields the 413 case in 9.1.5, as recorded in §6.4.4.4.
 - [web] httpx 0.28 release notes and Starlette `TestClient` requirements — confirmed that the deprecated `app=` argument was removed in 0.28.0 and that TestClient needs Starlette 0.37.2 or later, which the resolved 0.41.3 satisfies (9.1.4), as recorded in §3.2.
+- [web] Node.js `AbortSignal` documentation — confirmed that `AbortSignal.any` was added in Node.js 20.3, which the journey harness relies on and which sets the effective runtime floor recorded in §3.1 and §3.6.
 
 **Specification sections cross-referenced.**
 
@@ -8386,5 +8418,5 @@ Every register in this appendix rests on the files below, on the git commands na
 - §5.1.2 — the `C1` to `C10` component identifiers registered in 9.1.10.
 - §6.4.6.2 and §6.5.4.5 — the `SEC-` control dispositions and the `O1` to `O7` improvement sequence referenced in 9.1.10.
 - §6.5.2.4 and §6.5.6 — the `MON-` alert rules and the `npm start` correction that R-01 consolidates.
-- 9.1.9 — the `R-01` to `R-09` discrepancies introduced in this appendix, and the register they belong to.
-
+- §6.6 — the test inventory, the harness design and the coverage explanation that R-10 and R-11 depend on.
+- 9.1.9 — the `R-01` to `R-11` discrepancies introduced in this appendix, and the register they belong to.
